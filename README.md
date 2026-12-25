@@ -1,0 +1,72 @@
+# Repo Patrol
+
+Repo Patrol 为多个 GitCode 仓库提供独立的 Issue 分流、PR 检视、实时看板和定期报告。每个仓库使用一个 TOML 配置，共用同一份代码。默认只读，不会自动评论、打标签、审批或合并。
+
+当前适配 GitCode 的接口、门禁和检视机器人协议。项目可托管在 GitHub，运行无需 GitHub Actions。定时调度使用 macOS 用户级 launchd。
+
+## 快速试用
+
+准备 Python 3.12 和 Git。在仓库根目录执行离线测试，无需登录。
+
+```sh
+unset PATROL_CONFIG
+python3.12 -B -m unittest discover
+```
+
+复制示例配置到仓库之外。将 repository、account、bot 和带时区的 start 替换成目标仓库、GitCode 登录名、检视机器人登录名和需要补扫的起点。
+
+```sh
+mkdir -p "$HOME/.config/repo-patrol"
+cp project.example.toml "$HOME/.config/repo-patrol/project.toml"
+export PATROL_CONFIG="$HOME/.config/repo-patrol/project.toml"
+```
+
+[示例配置](project.example.toml) 还可设置回复文案、允许的标签、复核关注点、CI 成功和阻塞标签、周报收件人及数据根目录。凭据由本机 CLI 管理，配置中不要填写令牌。
+
+首次离线预览只读本地数据，无需连接 GitCode。
+
+```sh
+python3.12 -B digest.py --preview
+```
+
+远端巡检要求 gitcode CLI 已登录并与 account 一致。处理已有检视报告及正式 Issue 分流还需要能运行 codex exec 的 Codex CLI，建议在配置中指定可执行文件绝对路径。本地分析会把差异和相关评论作为输入交给 Codex，请先确认目标仓库允许使用该服务。
+
+```sh
+python3.12 -B patrol.py --audit
+python3.12 -B patrol.py --read-only
+```
+
+| 命令 | 行为 |
+| --- | --- |
+| patrol.py --audit | 使用内存副本核对远端，写本地 audit.md，不触发机器人或深度复核 |
+| patrol.py --read-only | 持久化扫描队列，复核可匹配的已有报告并生成看板，禁止远端写入 |
+| patrol.py | 仅在配置明确设置 write = true 时运行。可打标签、回复 Issue 并发评论触发机器人 |
+| digest.py --preview | 刷新看板并生成带 preview 后缀的日报和周报预览 |
+| digest.py | 刷新看板，17 点后生成正式日报，周五另生成未发送的 EML 草稿 |
+
+## 多仓库调度
+
+不同项目分别复制配置并指定不同的 owner/repo。每次运行只选择一个配置。安装工具生成两个独立的任务文件，默认不会加载它们。生成前确认 PATH 中可找到 gitcode。
+
+```sh
+python3.12 -B install_local.py "$PATROL_CONFIG" --destination ./launchd
+```
+
+核对输出的两个 plist 后，分别执行 `launchctl bootstrap "gui/$(id -u)" "/绝对路径/任务.plist"`。停用时用相同的路径执行 `launchctl bootout "gui/$(id -u)" "/绝对路径/任务.plist"`。每份配置的标签名包含仓库标识与摘要，避免重名。改变写入模式、项目名称或解释器后需要重新生成并加载对应任务。请勿对同一项目并行运行两套调度器。
+
+| 时间 | 输出 |
+| --- | --- |
+| 每小时整点 | index.html、latest.md 和带时间戳的逐轮日志 |
+| 每天 17 点 | daily.html 及按日期归档的日报，区分当日新增、前晚补录和后续工作 |
+| 每周五 17 点 | weekly-YYYY-MM-DD.eml，包含纯文本和 HTML，程序不会发信 |
+
+统计使用北京时间，launchd 按 Mac 系统时区触发。需要准点运行时请将系统时区设为北京时间并保持用户已登录、设备唤醒。
+
+## 队列与恢复
+
+- 默认状态目录为 `~/.local/share/repo-patrol/<owner>/<repo>/`，报告在 `~/Repo-Patrol/<owner>/<repo>/`。仓库目录名统一转小写。不要在配置间混用 SQLite 数据库。迁移已有项目时先停旧任务并备份数据库、回执和源配置，避免重复评论。
+- 机器人结果需带匹配的触发编号和提交版本，或符合 review-twin 标记协议。自定义机器人可在 patrol.py 的 reports 和 hourly.py 的 twin_revision 中扩展。缺少必要门禁或证据时不会给出合入建议。
+- 优先读取 PR 差异。出现截断时，按完整 base/head SHA 尝试内容接口，或从状态目录下 source.path 指定的本地 Git 对象库只读补取。无法核对行数的文件保留为未覆盖。大变更可分批续检。
+- 同一材料的技术失败最多尝试两次，首次失败后至少间隔 30 分钟。缺少验证资料时等待新材料。系统故障、复核完成率和业务状态分别统计。告警有变化时会更新 alerts.txt。
+- 退出码 0 表示系统执行正常，仍可能存在业务待办。1 为局部执行错误，2 为认证、扫描或数据库故障，3 为本机文件或报告生成故障。
+- 可对旧版数据库副本执行 `python3.12 -B replay.py /路径/副本.sqlite3` 离线检查存储文本的分流结果，不更改线上队列。

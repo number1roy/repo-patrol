@@ -1,0 +1,16 @@
+# 每个仓库使用一份独立配置。只在本机保存副本，不填写令牌。
+repository = "example/project"
+account = "example-user"
+bot = "review-bot"
+start = "2026-12-21T11:00:00+08:00" # 运行前改成期望的补扫起点
+write = false
+state_dir = "~/.local/share/repo-patrol"
+output_dir = "~/Repo-Patrol"
+codex = "codex"
+reply = "感谢反馈，已关注到该问题"
+focus = "正确性、兼容性、资源使用、错误处理和回归测试"
+ci_success = ["ci-pipeline-passed", "ci-pipeline-success"]
+blocking_labels = ["stat/needs-squash", "docs-ci-pipeline-failed"]
+recipients = []
+# approval_bot = "approval-bot"
+# tags = ["bug", "feature", "question", "rfc", "kind/task"]
