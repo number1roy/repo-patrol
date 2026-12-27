@@ -115,6 +115,7 @@ def rebuild(f, p, repo=None):
 def collect(n, p, budget, db=None, signature="", repo=None):
     result = {}
     missing = {}
+    deadlines = []
     restored = []
     seen = set()
     pages = 0
@@ -176,12 +177,15 @@ def collect(n, p, budget, db=None, signature="", repo=None):
                     if db
                     else None
                 )
-                if saved:
-                    diff = json.loads(saved[0])
-                    if not diff:
-                        missing[name] = reason + "，两种来源均不可用"
-                        continue
-                else:
+                cached = json.loads(saved[0]) if saved else None
+                now = h.now()
+                retry = cached if isinstance(cached, dict) else {}
+                if retry and h.stamp(retry["retry_at"]) > now:
+                    deadlines.append(retry["retry_at"])
+                    missing[name] = reason + "，缺少可核对的版本内容"
+                    continue
+                diff = cached if isinstance(cached, str) else None
+                if not diff:
                     budget(110)
                     diff = None
                     for local in (
@@ -210,11 +214,25 @@ def collect(n, p, budget, db=None, signature="", repo=None):
                                         raise exc
                                     break
                                 raise
+                    value = diff
+                    if not diff:
+                        day = now.date().isoformat()
+                        count = 1 + (retry["count"] if retry.get("day") == day else 0)
+                        due = now + h.timedelta(hours=2)
+                        if count >= 3:
+                            due = max(
+                                due,
+                                (now + h.timedelta(days=1)).replace(
+                                    hour=0, minute=0, second=0, microsecond=0
+                                ),
+                            )
+                        value = dict(day=day, count=count, retry_at=due.isoformat())
+                        deadlines.append(value["retry_at"])
                     if db:
                         with db:
                             db.execute(
                                 "insert or replace into analysis_cache values(?,?)",
-                                (key, json.dumps(diff)),
+                                (key, json.dumps(value)),
                             )
                     if not diff:
                         missing[name] = reason + "，缺少可核对的版本内容"
@@ -238,6 +256,7 @@ def collect(n, p, budget, db=None, signature="", repo=None):
         total=len(seen),
         read=len(result),
         missing=missing,
+        retry_at=min(deadlines, default=None),
         restored=restored,
         files=sorted(seen),
         pages=pages,

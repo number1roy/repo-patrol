@@ -816,7 +816,12 @@ class TestPatrol(unittest.TestCase):
         self.assertEqual(len(self.notes), 2)
         page = (self.root / "index.html").read_text()
         self.assertIn("首 4 小时 · 系统检查通过", page)
-        self.assertIn("严重 · 连续三轮", page)
+        self.assertNotIn("严重 · 连续三轮", page)
+        self.assertEqual(
+            [m["复核"] for m in v.health.samples(runs)],
+            [[0, 1], [0, 0], [0, 0], [0, 0]],
+        )
+        self.assertIn("结论复用 1", page)
         self.assertIn("待补验证", (self.root / "daily.html").read_text())
 
     def test_read_only_writes_local_report_only(self):
@@ -835,3 +840,586 @@ class TestPatrol(unittest.TestCase):
         self.assertFalse(self.notes)
         self.assertIn("只读巡检", (self.root / "latest.md").read_text())
         self.assertTrue((self.root / "index.html").exists())
+
+    def test_excluded_pull_never_polled(self):
+        v.put(self.db, "excluded_pulls", v.dump(["1"]))
+        issue = dict(self.p, title="同号 Issue")
+        pages = lambda path: [[issue if path.startswith("issues") else self.p]]
+        with (
+            patch.object(h, "pages", side_effect=pages),
+            patch.object(h, "detail", side_effect=AssertionError("excluded")),
+            patch.object(v, "_pull") as inspect,
+        ):
+            for full in (True, False):
+                v.scan(self.db, h.hour_end(h.now()), full)
+                self.assertEqual(json.loads(v.get(self.db, "touched")), [])
+            self.assertEqual(v.get(self.db, "title/issues/1"), "同号 Issue")
+            self.assertTrue(v.pull(self.db, "1", only_poll=True).startswith(v.SKIP))
+            self.assertEqual(
+                v.batch(self.db, h.hour_end(h.now()), lambda *args: None, audit=True),
+                [],
+            )
+            inspect.assert_not_called()
+
+    def test_skip_management(self):
+        import skip_pr as skip
+
+        self.step()
+        original = v.read(self.db, "1")["versions"]
+        self.assertEqual(skip.update(self.db, "add", "#1，2 1"), ["1", "2"])
+        self.assertEqual(skip.update(self.db, "add", "1"), [])
+        self.assertEqual(v.read(self.db, "1")["status"], v.SKIP)
+        self.assertFalse(list(h.pending(self.db)))
+        self.assertIn("PR 跳过名单（2）", g.view(self.db))
+        with self.assertRaises(ValueError):
+            skip.update(self.db, "remove", "1 x")
+        self.assertEqual(v.excluded_pulls(self.db), {"1", "2"})
+        v.put(self.db, "full", h.now().date().isoformat())
+        skip.update(self.db, "remove", "1、2")
+        self.assertIsNone(v.get(self.db, "full"))
+        self.assertEqual(v.read(self.db, "1")["versions"], original)
+        self.assertEqual(v.read(self.db, "1")["status"], v.WAIT)
+        self.summary()
+        self.assertEqual(self.step(11), v.READY)
+        self.assertEqual(len(self.notes), 2)
+
+    def test_skip_atomic(self):
+        import skip_pr as skip
+
+        self.db.execute(
+            "CREATE TRIGGER reject_skip BEFORE UPDATE ON work BEGIN SELECT RAISE(ABORT,'test'); END"
+        )
+        with self.assertRaises(h.sqlite3.IntegrityError):
+            skip.update(self.db, "add", "1 2")
+        self.assertEqual(v.excluded_pulls(self.db), set())
+        self.assertEqual(
+            self.db.execute("select count(*) from changes").fetchone()[0], 0
+        )
+
+    def test_menu_releases_before_dashboard(self):
+        import locks, skip_pr
+
+        def refresh(db):
+            with locks.acquire(self.root / "lock", 0):
+                self.assertEqual(v.excluded_pulls(db), {"1"})
+
+        with (
+            patch.object(v, "BASE", self.root),
+            patch.object(v.cfg, "require_config"),
+            patch("sys.argv", ["skip_pr.py", "add", "1"]),
+            patch.object(g, "dashboard", side_effect=refresh) as dashboard,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            skip_pr.main()
+            dashboard.assert_called_once()
+
+    def test_lock_timeout_and_retry(self):
+        import locks
+
+        with locks.acquire(self.root / "lock"):
+            with self.assertRaises(locks.Busy):
+                with locks.acquire(self.root / "lock", 0):
+                    self.fail()
+        with (
+            patch.object(locks.fcntl, "flock", side_effect=[BlockingIOError(), None]),
+            patch.object(locks.time, "sleep") as sleep,
+        ):
+            with locks.acquire(self.root / "lock"):
+                sleep.assert_called_once()
+
+    def test_version_conflicts_after_approval(self):
+        self.p["base"] = {"sha": "c" * 40}
+        self.step()
+        self.summary()
+        self.assertEqual(self.step(11), v.READY)
+        for metadata in (
+            dict(position={"head_sha": "b" * 40}),
+            dict(position={"base_sha": "b" * 40}),
+            dict(commit_id="b" * 40),
+        ):
+            self.notes[-1].pop("position", None)
+            self.notes[-1].update(metadata)
+            self.assertEqual(self.step(1), v.MANUAL)
+
+    def test_visible_objection(self):
+        self.step()
+        self.summary("<!-- 标记 -->\n不建议合入\nP1 未解决")
+        self.assertNotEqual(self.step(11), v.READY)
+        self.assertFalse(v.review_parser.parse("综合\n建议合入\n<!-- 损坏")["approval"])
+
+    def test_preskipped_count(self):
+        import skip_pr, health
+
+        skip_pr.update(self.db, "add", "2", "重复提交")
+        with patch.object(
+            h,
+            "pages",
+            side_effect=lambda path: (
+                [[dict(self.p, number=2)]] if path.startswith("pulls") else []
+            ),
+        ):
+            v.scan(self.db, h.hour_end(h.now()), True)
+        self.assertTrue(v.read(self.db, "2")["done"])
+        self.assertNotIn("2", json.loads(v.get(self.db, "touched")))
+        rows = g.snapshot(self.db)[0]
+        self.assertIn("主动跳过 1 个", health.skip_counts(rows, h.START, h.now()))
+        self.assertEqual(next(r["title"] for r in rows if r["n"] == "2"), "A")
+
+    def test_expiry_pauses_wait(self):
+        import skip_pr, health
+
+        self.step()
+        skip_pr.update(
+            self.db, "add", "1", "等待确认", (h.now() + 48 * 60 * v.MINUTE).isoformat()
+        )
+        self.clock.return_value += 47 * 60 * v.MINUTE
+        self.assertFalse(skip_pr.expire(self.db))
+        self.clock.return_value += 60 * v.MINUTE
+        self.assertEqual(skip_pr.expire(self.db), ["1"])
+        self.assertEqual(self.step(), v.WAIT)
+        self.assertEqual(len(self.notes), 1)
+        rows = g.snapshot(self.db)[0]
+        self.assertFalse(rows[0]["overdue"])
+        self.assertFalse(health.flags([], rows, h.now()))
+        self.assertEqual(v.read(self.db, "1")["paused_seconds"], 48 * 3600)
+
+    def test_skip_backup_and_legacy(self):
+        import skip_pr
+
+        v.put(self.db, "excluded_pulls", '["42"]')
+        skip_pr.update(self.db, "add", "1", "待确认")
+        dest = self.root / "list.json"
+        skip_pr.export_file(self.db, dest)
+        skip_pr.update(self.db, "remove", "1")
+        self.assertEqual(
+            skip_pr.apply(self.db, "add", skip_pr.import_plan(dest)), ["1"]
+        )
+        self.assertEqual(skip_pr.entries(self.db)["1"]["reason"], "待确认")
+        self.assertIsNone(skip_pr.entries(self.db)["42"]["until"])
+        self.assertEqual(len(json.loads(v.get(self.db, "skip_history"))), 3)
+        dest.write_text(
+            json.dumps(dict(repository=h.ROOT, items=[dict(number=2), dict(number=-3)]))
+        )
+        with self.assertRaises(ValueError):
+            skip_pr.import_plan(dest)
+
+    def test_missing_file_recovers(self):
+        self.step()
+        self.summary()
+        with patch.object(
+            v.evidence,
+            "collect",
+            return_value=(
+                {},
+                dict(total=1, read=0, restored=[], missing={"f": "截断"}),
+            ),
+        ) as collect:
+            self.assertEqual(self.step(11), v.READ)
+            self.assertEqual(self.step(119), v.READ)
+            collect.assert_called_once()
+        self.assertEqual(self.step(1), v.READY)
+        self.assertEqual(len(self.notes), 2)
+
+    def test_negative_cache_expires(self):
+        self.db.execute("insert into analysis_cache values('补读/s/f','null')")
+
+        def collect():
+            return v.evidence.collect("1", self.p, lambda t: None, self.db, "s")[1]
+
+        with (
+            patch.object(h, "api", return_value=[dict(filename="f", patch=None)]),
+            patch.object(
+                v.evidence,
+                "rebuild",
+                side_effect=[ValueError(), ValueError(), ValueError(), "@@\n-a\n+b"],
+            ) as rebuild,
+        ):
+            for i in range(3):
+                self.assertTrue(collect()["missing"])
+                self.assertTrue(collect()["missing"])
+                self.clock.return_value += 120 * v.MINUTE
+            self.assertTrue(collect()["missing"])
+            self.assertEqual(rebuild.call_count, 3)
+            self.clock.return_value += 24 * 60 * v.MINUTE
+            self.assertEqual(collect()["restored"], ["f"])
+            self.assertEqual(collect()["restored"], ["f"])
+            self.assertEqual(rebuild.call_count, 4)
+
+    def test_missed_friday_job(self):
+        fri = h.START.replace(day=25, hour=17)
+        g.refresh_daily(self.db, fri)
+        path = next(self.root.glob("*.eml"))
+        self.assertEqual(
+            BytesParser(policy=policy.default).parsebytes(path.read_bytes())[
+                "X-Unsent"
+            ],
+            "1",
+        )
+        path.unlink()
+        g.refresh_daily(self.db, fri + v.MINUTE)
+        self.assertFalse(path.exists())
+
+    def test_previous_verified_cache(self):
+        self.step()
+        self.summary()
+        self.assertEqual(self.step(11), v.READY)
+        d = v.read(self.db, "1")
+        ver = d["versions"][d["sha"]]
+        legacy = v.fingerprint(
+            [
+                "v2.2",
+                "A",
+                None,
+                {},
+                d["sha"],
+                None,
+                2,
+                [(c["id"], c["body"]) for c in self.notes],
+            ]
+        )
+        ver.update(signature=legacy, safety_version="2.2")
+        v.save(self.db, "1", d)
+        with patch.object(
+            v, "assess", side_effect=AssertionError("unexpected reanalysis")
+        ):
+            self.assertEqual(self.step(60), v.READY)
+        ver = v.read(self.db, "1")["versions"][d["sha"]]
+        self.assertEqual(ver["safety_version"], "2.4")
+        self.assertEqual(ver["cache_signature"], legacy)
+
+    def test_busy_dashboard_keeps_update(self):
+        import locks, skip_pr
+
+        with (
+            patch.object(v, "BASE", self.root),
+            patch.object(v.cfg, "require_config"),
+            patch("sys.argv", ["skip_pr.py", "add", "1"]),
+            locks.acquire(self.root / "digest.lock"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            skip_pr.main()
+        self.assertIn("名单已保存", err.getvalue())
+        self.assertEqual(v.excluded_pulls(self.db), {"1"})
+
+    def test_malformed_html_before_footer(self):
+        self.step()
+        self.summary("<!-- 未闭合\n不建议合入")
+        self.assertEqual(self.step(11), v.MANUAL)
+
+    def test_v24_conflicting_verdicts(self):
+        self.step()
+        self.summary()
+        original = self.notes[-1]["body"]
+        for line in [
+            "P1风险：越界",
+            "P0阻塞：需处理",
+            "此处p2风险",
+            "不应合入",
+            "暂缓合并",
+            "请先修复再合入",
+            "不 **建议** 合并",
+            "Do not merge",
+        ]:
+            with self.subTest(line=line):
+                self.notes[-1]["body"] = original.replace("综合", "综合\n" + line)
+                self.assertNotEqual(self.step(11), v.READY)
+        for line in ["<!-- P1风险 -->", "FP16", "P10", "AP1B"]:
+            with self.subTest(line=line):
+                self.assertTrue(
+                    v.review_parser.parse("综合\n建议合入\n" + line)["approval"]
+                )
+
+    def test_latest_only_and_late_old_edit(self):
+        self.step()
+        self.summary()
+        self.assertEqual(self.step(11), v.READY)
+        self.note("@" + h.BOT)
+        self.assertEqual(self.step(1), v.WAIT)
+        self.assertEqual(self.step(11), v.WAIT)
+        self.assertEqual(len(self.notes), 3)
+        self.summary("不应合入")
+        self.notes[1]["updated_at"] = (h.now() + v.MINUTE).isoformat()
+        self.assertEqual(self.step(5), v.MANUAL)
+        self.assertEqual(v.read(self.db, "1")["versions"]["a" * 40]["evidence"], 4)
+
+    def test_same_time_two_triggers(self):
+        self.step()
+        self.summary()
+        self.note("@" + h.BOT)
+        self.assertEqual(self.step(11), v.WAIT)
+        self.summary()
+        self.assertEqual(self.step(11), v.READY)
+        self.assertEqual(len(self.notes), 4)
+
+    def test_retry_ignores_late_first_report(self):
+        self.step()
+        self.step(120)
+        self.summary()
+        self.notes[-1]["body"] = self.notes[-1]["body"].replace(":2 -->", ":1 -->")
+        self.assertEqual(self.step(11), v.WAIT)
+        self.assertEqual(self.step(120), v.MANUAL)
+        self.assertEqual(len(self.notes), 3)
+
+    def test_preserve_local_on_migration(self):
+        import restore_reviews
+
+        self.step()
+        self.summary()
+        self.step(11)
+        before = h.sqlite3.connect(":memory:")
+        self.addCleanup(before.close)
+        self.db.backup(before)
+        d = v.read(self.db, "1")
+        a = d["versions"][d["sha"]]
+        a.pop("robot_text")
+        a.update(cache_signature="wrong", summary=h.BOT + " 机器人原文")
+        v.save(self.db, "1", d)
+        self.assertFalse(restore_reviews.recover(self.db, before))
+        a["cache_signature"] = a["signature"]
+        assessed = a["assessed"]
+        a["assessed"] = v.iso() + "1"
+        v.save(self.db, "1", d)
+        self.assertFalse(restore_reviews.recover(self.db, before))
+        a["assessed"] = assessed
+        v.save(self.db, "1", d)
+        with self.db:
+            self.assertEqual(
+                restore_reviews.recover(self.db, before), [("1", d["sha"])]
+            )
+            self.assertFalse(restore_reviews.recover(self.db, before))
+        self.assertEqual(
+            v.read(self.db, "1")["versions"][d["sha"]]["robot_text"],
+            h.BOT + " 机器人原文",
+        )
+        self.step(60)
+        a = v.read(self.db, "1")["versions"][d["sha"]]
+        self.assertEqual(a["summary"], "覆盖")
+        self.assertIn("建议合入", a["robot_text"])
+
+    def test_durable_blocker_on_pause_and_failure(self):
+        self.step()
+        self.summary()
+        with patch.object(
+            v, "ask", return_value={"质量": "修改", "完整": True, "依据": "P1：需修复"}
+        ):
+            self.assertEqual(self.step(11), v.FIX)
+        self.note("新增说明")
+        for error, status in [
+            (v.ContinueNextHour(), v.READ),
+            (RuntimeError(), v.MANUAL),
+        ]:
+            with patch.object(v, "assess", side_effect=error):
+                self.assertEqual(self.step(60), status)
+            for head in ["a" * 40, "b" * 40]:
+                refs = v.blockers(v.read(self.db, "1"), head)
+                self.assertEqual(refs["a" * 40 + "/summary"]["text"], "P1：需修复")
+        with patch.object(
+            v, "ask", return_value={"质量": "通过", "完整": True, "依据": "无证据"}
+        ):
+            self.assertEqual(self.step(60), v.MANUAL)
+        self.note("提供回归证据")
+        self.assertEqual(self.step(60), v.READY)
+
+    def test_proof_bound_to_issue_text(self):
+        key = "a" * 40 + "/12"
+        old = {key: dict(comment="12", text="P1 问题一")}
+        cur = dict(
+            remedy="已验证",
+            fixes=v.verify_fixes(
+                old,
+                [
+                    {
+                        "历史整改": "已验证",
+                        "逐条整改": {key: {"状态": "已验证", "证据": "f:1"}},
+                    }
+                ],
+                "b" * 40,
+            ),
+        )
+        old[key]["text"] = "P1 问题二"
+        self.assertFalse(v.fixes_verified(old, cur, "b" * 40))
+
+    def test_reuse_identical_batches_only(self):
+        self.step()
+        self.summary()
+        data = {"f": "z" * 72000}
+
+        def files(path, payload=None):
+            if "/files?" in path:
+                return [dict(filename="f", patch={"diff": data["f"]})]
+            return self.api(path, payload)
+
+        with (
+            patch.object(h, "api", side_effect=files),
+            patch.object(
+                v, "ask", return_value={"质量": "通过", "完整": True, "依据": "通过"}
+            ) as ask,
+        ):
+            self.assertEqual(self.step(11), v.READY)
+            self.assertEqual(ask.call_count, 3)
+            self.note("新增说明")
+            self.assertEqual(self.step(60), v.READY)
+            self.assertEqual(ask.call_count, 4)
+            data["f"] = "X" + "z" * 71999
+            self.note("新增第二条说明")
+            self.step(60)
+            self.assertEqual(ask.call_count, 6)
+            self.p["base"] = {"sha": "e" * 40}
+            self.step(60)
+            self.assertEqual(ask.call_count, 9)
+            self.notes[1]["body"] = self.notes[1]["body"].replace("综合", "综合评分")
+            self.step(60)
+            self.assertEqual(ask.call_count, 12)
+
+    def test_resume_counters_and_alarm(self):
+        self.step()
+        self.summary()
+
+        def batch():
+            self.clock.return_value += 60 * v.MINUTE
+            metrics = v.counters()
+            with (
+                patch.object(v, "METRICS", metrics),
+                patch.object(v, "scan", return_value="全量"),
+            ):
+                v.batch(self.db, h.hour_end(h.now()), lambda *x: None, metrics=metrics)
+            return metrics
+
+        with patch.object(v, "ask", side_effect=v.ContinueNextHour):
+            partial = batch()
+        self.assertEqual(partial["续检中"], 1)
+        done = batch()
+        self.assertEqual((done["续检完成"], done["复核"]), (1, [1, 1]))
+        reused = batch()
+        self.assertEqual(
+            (reused["结论复用"], reused["复核"], reused["分析"]), (1, [0, 0], [0, 0])
+        )
+        self.assertNotIn("复核", v.health.flags([reused] * 3, [], h.now()))
+        self.note("变化")
+        with patch.object(v, "ask", side_effect=ValueError("格式")):
+            failed = batch()
+        self.assertEqual(failed["复核失败"], 1)
+        self.assertIn("分析", v.health.flags([failed] * 3, [], h.now()))
+        self.assertIn("续检完成 1", v.health.activity([partial, done, reused, failed]))
+
+    def test_legacy_batch_checkpoint_upgrade(self):
+        self.step()
+        self.summary()
+        with patch.object(v, "ask", side_effect=v.ContinueNextHour):
+            self.assertEqual(self.step(11), v.READ)
+        d = v.read(self.db, "1")
+        a = d["versions"][d["sha"]]
+        files = self.api("/files?")
+        group = list(
+            v.chunks(
+                [("f", files[0]["patch"]["diff"])]
+                + [("讨论 " + str(c["id"]), c["body"]) for c in self.notes]
+            )
+        )[0]
+        data = [d["sha"], self.p["title"], self.notes[-1]["body"], {}, group]
+        key = v.fingerprint(["v2.2", a["signature"], data])
+        with self.db:
+            self.db.execute(
+                "insert into analysis_cache values(?,?)",
+                (key, v.dump({"质量": "通过", "完整": True, "依据": "旧批次"})),
+            )
+        with patch.object(v, "ask", side_effect=AssertionError("重复复核")):
+            self.assertEqual(self.step(60), v.READY)
+        self.assertEqual(
+            self.db.execute(
+                "select count(*) from analysis_cache where k<>?", (key,)
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_archived_multiple_issues_and_changed_head(self):
+        self.step()
+        self.summary("P1风险：机器人意见")
+        with patch.object(
+            v,
+            "ask",
+            return_value={"质量": "修改", "完整": True, "依据": "本地发现越界"},
+        ):
+            self.assertEqual(self.step(11), v.FIX)
+        self.p["head"]["sha"] = "b" * 40
+        self.step()
+        d = v.read(self.db, "1")
+        refs = v.blockers(d, "b" * 40)
+        self.assertEqual(
+            {r["text"] for r in refs.values()}, {"本地发现越界", "P1风险：机器人意见"}
+        )
+        self.step(11)
+        self.summary()
+        self.assertEqual(self.step(11), v.MANUAL)
+        self.assertEqual(v.blockers(v.read(self.db, "1"), "b" * 40), refs)
+
+    def test_mixed_metric_versions(self):
+        runs = []
+        for i in range(2):
+            m = v.counters()
+            m["复核"] = [5, 5] if i == 0 else [0, 1]
+            if i:
+                m.update({"口径": "2.4", "结论复用": 12, "复核失败": 1})
+            t = h.START + i * 60 * v.MINUTE
+            path = self.root / t.strftime("%Y-%m-%d_%H-%M-%S.md")
+            path.write_text(
+                "两路分页完整。\n运行指标 "
+                + v.dump(m)
+                + "\n结束时间 "
+                + t.isoformat()
+                + " 异常项 无\n"
+            )
+            runs.append((t, True, 1, path))
+        html = g.health(runs, h.START, h.now())
+        self.assertIn("V2.4 复核完整 0/1", html)
+        self.assertNotIn("复核完整 5/6", html)
+        self.assertIn("结论复用 12", html)
+
+    def test_v23_cached_approval_is_reparsed(self):
+        self.step()
+        self.summary("P1风险：必须修复")
+        self.assertNotEqual(self.step(11), v.READY)
+        d = v.read(self.db, "1")
+        a = d["versions"][d["sha"]]
+        a.update(safety_version="2.3", complete=True, quality="通过", settled=True)
+        a["report"].update(approval=True, risk=[])
+        d.update(status=v.READY, done=True)
+        v.save(self.db, "1", d)
+        self.assertEqual(g.snapshot(self.db)[0][0]["status"], v.MANUAL)
+        self.assertNotEqual(self.step(60), v.READY)
+
+    def test_changed_title_while_reviewing(self):
+        self.step()
+        self.summary()
+        with patch.object(
+            h, "detail", side_effect=[self.p, self.p, dict(self.p, title="Changed")]
+        ):
+            self.assertEqual(self.step(11), v.WAIT)
+
+    def test_latest_timeout_does_not_count_cached_success(self):
+        self.step()
+        self.summary()
+        self.assertEqual(self.step(11), v.READY)
+        self.note("@" + h.BOT)
+        self.assertEqual(self.step(11), v.WAIT)
+        self.assertFalse(v.read(self.db, "1")["versions"]["a" * 40]["complete"])
+        self.clock.return_value += 120 * v.MINUTE
+        m = v.counters()
+        with patch.object(v, "scan", return_value="全量"):
+            v.batch(self.db, h.hour_end(h.now()), lambda *a: None, metrics=m)
+        self.assertEqual(v.read(self.db, "1")["status"], v.MANUAL)
+        self.assertEqual(m["结论复用"], 0)
+        self.assertEqual(m["复核"], [0, 0])
+
+    def test_changed_note_metadata_rechecks_batch(self):
+        self.step()
+        self.summary()
+        self.note("新反馈")
+        self.step(11)
+        self.notes[-1]["position"] = {"head_sha": "a" * 40}
+        with patch.object(
+            v, "ask", return_value={"质量": "修改", "依据": "行级意见", "完整": True}
+        ) as ask:
+            self.assertEqual(self.step(60), v.FIX)
+            ask.assert_called_once()

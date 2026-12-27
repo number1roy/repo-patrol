@@ -1,7 +1,7 @@
 """Local HTML dashboard, 17:00 daily snapshot and Friday MIME report."""
 
 import datetime as dt
-import fcntl
+import locks
 import hashlib
 import json
 import re
@@ -95,6 +95,7 @@ def level(text):
 
 def snapshot(db):
     records, runs = history()
+    excluded = v.excluded_pulls(db)
     rows = []
     for kind, n, created, raw in db.execute(
         "select kind,num,created,data from work order by created desc"
@@ -142,6 +143,10 @@ def snapshot(db):
                 summary += " · 未覆盖 " + " / ".join(
                     k + " " + val for k, val in list(coverage["missing"].items())[:30]
                 )
+                if coverage.get("retry_at"):
+                    summary += " · 最早补读 " + h.stamp(coverage["retry_at"]).strftime(
+                        "%m-%d %H:%M"
+                    )
         if current.get("execution"):
             summary += (
                 " · 执行 "
@@ -163,7 +168,7 @@ def snapshot(db):
             or not verified
             or not current.get("settled")
             or not report.get("approval")
-            or current.get("safety_version") != "2.2"
+            or current.get("safety_version") != "2.4"
         ):
             status = v.MANUAL
             info = "结论已失效，需重新核对版本、证据和整改记录"
@@ -197,10 +202,18 @@ def snapshot(db):
             else:
                 status = v.WAIT
                 info = "旧版记录，待核实"
+        if not issue and n in excluded:
+            status = v.SKIP
+            info = (
+                d.get("reason", "用户指定跳过")
+                if d.get("status") == v.SKIP
+                else "用户指定跳过"
+            )
         if status == v.SKIP:
             summary = ""
         since = current.get("first") or d.get("sent") or created
-        age = (h.now() - h.stamp(since)).total_seconds() / 3600
+        resumed = h.stamp(d.get("resumed_at") or created)
+        age = (h.now() - max(h.stamp(since), resumed)).total_seconds() / 3600
         overdue = (
             "等待超过 2 小时"
             if age >= 2 and status in (v.WAIT, v.READ, v.VERIFY, v.MANUAL)
@@ -225,13 +238,15 @@ def snapshot(db):
                 title=v.get(db, "title/" + kind + "/" + n) or "",
                 updated=d.get("checked", ""),
                 coverage=coverage,
-                progress=h.stamp(
-                    current.get("progress") or d.get("changed") or created
+                progress=max(
+                    resumed,
+                    h.stamp(current.get("progress") or d.get("changed") or created),
                 ),
+                excluded=not issue and n in excluded,
                 changed=d.get("changed", ""),
                 versions=d.get("versions", {}),
                 previous=old,
-                details=current.get("findings", []),
+                details=[] if status == v.SKIP else current.get("findings", []),
                 kind="Issue" if issue else "PR",
                 date=h.stamp(created).astimezone(h.TZ),
                 sha=sha[:10],
@@ -282,7 +297,7 @@ def view(db, scope="总览", now=None, email=False):
     resolved = sum(r["status"] == "已处理" for r in issues)
     eligible = [r for r in prs if r["status"] != v.SKIP]
     complete = sum(r["status"] in (v.FIX, v.READY, v.CI) for r in eligible)
-    past = [r for r in active if r["remedy"]]
+    past = [r for r in active if r["remedy"] and not r["excluded"]]
     fixed = sum(r["remedy"] == "已验证" for r in past)
     avg = round(statistics.mean(r[2] for r in runs)) if runs else 0
     counts = [
@@ -326,9 +341,10 @@ def view(db, scope="总览", now=None, email=False):
         + "</p>"
         + health(runs, start, now)
         + monitoring.summary(rows, start, now, runs)
+        + monitoring.skip_counts(rows, start, now)
         + corrections(db, start.date(), now.date())
     )
-    attempted = [r for r in prs if r["sent"]]
+    attempted = [r for r in prs if r["sent"] and not r["excluded"]]
     durations = [
         (h.stamp(r["assessed"]) - h.stamp(r["sent"])).total_seconds() / 60
         for r in attempted
@@ -469,10 +485,13 @@ def health(runs, start, now):
     stats = [run_state(s) for s in data]
     metrics = [m for s in data if (m := run_metrics(s))]
 
+    modern = [m for m in metrics if m.get("口径") == "2.4"]
+
     def metric(name):
+        selected = modern if name == "复核" and modern else metrics
         return rate(
-            sum(x[name][0] for x in metrics if name in x),
-            sum(x[name][1] for x in metrics if name in x),
+            sum(x[name][0] for x in selected if name in x),
+            sum(x[name][1] for x in selected if name in x),
         )
 
     first = max(start, h.hour_end(h.START))
@@ -490,7 +509,8 @@ def health(runs, start, now):
     )
     return (
         f'<p class="sub">系统执行　完全成功 {stats.count("完全成功")}　部分成功 {stats.count("部分成功")}　执行失败 {stats.count("执行失败")}　·　启动 {rate(actual, expected)}　扫描完整 {rate(sum("两路分页完整" in s for s in data), len(data))}</p>'
-        f'<p class="sub">分项统计（仅含新版记录）　处理成功 {metric("处理")}　复核完整 {metric("复核")}　分析执行 {metric("分析")}　接口成功 {metric("接口")}　报告生成 {metric("报告")}</p>'
+        f'<p class="sub">分项统计（仅含新版记录）　处理成功 {metric("处理")}　{"V2.4 " if modern else ""}复核完整 {metric("复核")}　分析执行 {metric("分析")}　接口成功 {metric("接口")}　报告生成 {metric("报告")}</p>'
+        + monitoring.activity(metrics)
     )
 
 
@@ -595,6 +615,9 @@ def refresh_daily(db, now):
     if now.weekday() == 4:
         path = OUT / f"weekly-{now:%Y-%m-%d}.eml"
         prior = v.get(db, path.name)
+        if not prior and not path.exists():
+            write_draft(db, now, path)
+            return
         if (
             path.exists()
             and prior
@@ -636,8 +659,7 @@ def write_draft(db, now, path):
 
 def main():
     v.setup()
-    with (BASE / "digest.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locks.acquire(BASE / "digest.lock"):
         db = h.connect()
         v.init(db)
         dashboard(db)
@@ -651,6 +673,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except locks.Busy as exc:
+        print(v.iso(), "报告任务未启动", exc, file=sys.stderr)
+        sys.exit(3)
     except h.sqlite3.Error:
         sys.exit(2)
     except Exception as exc:

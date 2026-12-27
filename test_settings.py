@@ -92,3 +92,29 @@ class ConfigTest(TestCase):
             self.assertIn(repo, (out / "index.html").read_text())
             self.assertIn(repo, next(out.glob("daily-*.html")).read_text())
             self.assertTrue(next(out.glob("weekly-*.eml")).is_file())
+
+    def test_project_skip_isolation(self):
+        a = self.project("one", "red/tool")
+        b = self.project("two", "blue/tool")
+
+        def run(config, script, *args, check=True):
+            return subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).with_name(script)), *args],
+                env={**os.environ, "PATROL_CONFIG": str(config)},
+                capture_output=True,
+                text=True,
+                check=check,
+            )
+
+        for config in (a, b):
+            run(config, "digest.py", "--preview")
+        dest = str(self.root / "skip.json")
+        run(a, "skip_pr.py", "add", "42", "--reason", "duplicate")
+        run(a, "skip_pr.py", "export", dest)
+        self.assertIn("#42", run(a, "skip_pr.py", "list").stdout)
+        self.assertNotIn("#42", run(b, "skip_pr.py", "list").stdout)
+        self.assertNotEqual(
+            run(b, "skip_pr.py", "import", dest, check=False).returncode, 0
+        )
+        self.assertNotIn("#42", run(b, "skip_pr.py", "list").stdout)
+        self.assertIn("duplicate", (self.root / "out/red/tool/index.html").read_text())

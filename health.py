@@ -92,6 +92,17 @@ def changes(db, current, now):
     return new, cleared
 
 
+def activity(samples):
+    current = [m for m in samples if m.get("口径") == "2.4"]
+    if not current:
+        return ""
+
+    def count(k):
+        return sum(m.get(k, 0) for m in current)
+
+    return f"<p>V2.4 实际分析批次 {sum(m.get('分析', [0, 0])[1] for m in current)}　批次复用 {count('批次复用')}　结论复用 {count('结论复用')}　续检完成 {count('续检完成')}　续检中 {count('续检中')}　复核失败 {count('复核失败')}</p>"
+
+
 def panel(runs, rows, now, out):
     history = samples(runs[-12:])
     alarms = flags(history, rows, now, out)
@@ -115,6 +126,7 @@ def panel(runs, rows, now, out):
         + "".join(
             '<p style="color:#9b3415">' + escape(t) + "</p>" for t in alarms.values()
         )
+        + activity([latest])
         + observation(runs)
         + "</section>"
     )
@@ -128,8 +140,10 @@ def summary(rows, start, now, runs):
     restored = set()
     recovered = set()
     history = samples(runs)
+    modern = any(m.get("口径") == "2.4" for m in history)
     for sample in history:
-        outcomes.update(sample.get("条目", {}))
+        if not modern or sample.get("口径") == "2.4":
+            outcomes.update(sample.get("条目", {}))
         restored.update(sample.get("补读", []))
         recovered.update(sample.get("恢复", []))
     covered = [r["coverage"] for r in active if r.get("coverage")]
@@ -148,7 +162,8 @@ def summary(rows, start, now, runs):
     manual = sum(x == "需要人工确认" for x in outcomes.values())
     intervention = f"{manual}/{len(outcomes)}" if outcomes else "暂无"
     return (
-        f"<p>技术异常分类　{reasons}　人工确认（去重） {intervention}</p>"
+        ("<p>有效结论与人工确认仅统计 V2.4 实际复核。</p>" if modern else "")
+        + f"<p>技术异常分类　{reasons}　人工确认（去重） {intervention}</p>"
         f"<h2>复核进展与积压</h2><p>本期有效结论（按 PR 去重） {rate}　补读成功 {len(restored)} 项　故障恢复 {len(recovered)} 项</p><p>当前开放 PR　{pending or '无'}　已分析文件 {str(count) + '/' + str(total) if total else '暂无'}</p><p>超过 {days} 天未推进　"
         + ("、".join("#" + escape(r["n"]) for r in aged) or "无")
         + "</p>"
@@ -190,3 +205,9 @@ def observation(runs):
             f"<p>首 {window} 小时 · {label}　完成 {len(records)}/{elapsed}　完整扫描 {scans}　技术异常 {failures} 轮　曾形成有效结论 {len(valid)} 个 PR</p>"
         )
     return "<details><summary>V2.2 上线观察</summary>" + "".join(lines) + "</details>"
+
+
+def skip_counts(rows, start, end):
+    paused = [r for r in rows if r.get("excluded")]
+    fresh = sum(start <= r["date"] < end for r in paused)
+    return f"<p>本期新增中主动跳过 {fresh} 个 PR　·　已发现且仍在跳过名单中 {len(paused)} 个 PR（不计入复核待办）</p>"

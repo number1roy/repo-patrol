@@ -148,6 +148,19 @@ def live_view(db, now, rows, runs, out, scan):
         else None
     )
     body += monitoring.panel(runs, rows, now, out)
+    import skip_pr
+
+    meta = skip_pr.entries(db)
+    excluded = sorted(meta, key=int)
+    body += f"<section><details><summary>PR 跳过名单（{len(excluded)}）</summary>"
+    body += "<p>名单内的 PR 即使更新也不会复检。在当前项目配置下运行 <code>python3.12 -B skip_pr.py menu</code> 管理名单。</p>"
+    for num in excluded:
+        title = v.get(db, "title/pulls/" + num) or "尚无本地标题"
+        title += " · " + meta[num]["reason"] + " · " + (meta[num]["until"] or "永久")
+        body += (
+            f'<div class="row"><a href="{v.URL}pull/{num}">#{num}</a>　{e(title)}</div>'
+        )
+    body += "</details></section>"
     body += f'<div role="status" id="freshness" hidden data-scan="{int(scan.timestamp() * 1000)}" data-start="{int(started.timestamp() * 1000) if started else 0}" style="background:#8a2316;color:white;padding:14px;font-weight:bold"></div>'
     body += (
         '<div class="grid">'
@@ -251,7 +264,11 @@ def daily_view(db, now, rows, runs, scan):
         stamp += " · 缺报告 " + "、".join(missing)
     body = f'<div class="hero"><div class="kicker">{now:%Y.%m.%d}　 /　 北京时间</div><h1>今天新增 {len(pr)} 个 PR、{len(issues)} 个 Issue</h1><p>当日统计　00:00 至 {end:%H:%M}　 ·　 昨晚补录 {len(late)} 项　 ·　 两段共 {len(today) + len(late)} 项</p><p class="sub">{stamp}　 ·　 {now:%H:%M} 更新</p></div>'
 
-    body += health(rounds, zero, end) + corrections(db, zero.date(), zero.date())
+    body += (
+        health(rounds, zero, end)
+        + corrections(db, zero.date(), zero.date())
+        + monitoring.skip_counts(rows, zero, end)
+    )
 
     def entry(r):
         title = r["title"] if r["title"] not in ("dev", "main") else ""
