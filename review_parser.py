@@ -14,6 +14,33 @@ ANY_PRIORITY = PRIORITY.replace("[012]", "[0-3]")
 
 def parse(body):
     text = visible(body)
+    # Only suppress explicit, self-contained resolutions. Preserve adjacent blockers.
+    advice = []
+    lines = []
+    section = ""
+    for line in text.splitlines():
+        plain = line.strip(" -*。#").strip("*：: ")
+        if plain in ("建议材料", "可选建议", "必要证据", "待补证据", "上下文缺失"):
+            section = plain
+        elif line.startswith("#"):
+            section = ""
+        if re.fullmatch(
+            r"(?:建议材料|可选建议)[：:]\s*缺少可选(?:截图|附件|示例|补充材料|性能图表)[，,]\s*不影响合入",
+            plain,
+        ) or (
+            section in ("建议材料", "可选建议")
+            and re.fullmatch(
+                r"缺少可选(?:截图|附件|示例|补充材料|性能图表)[，,]\s*不影响合入", plain
+            )
+        ):
+            advice.append(plain)
+            continue
+        if re.fullmatch(
+            r"(?:已解决全部问题[，,]\s*)?(?:不存在未覆盖项|无未解决项)", plain
+        ):
+            continue
+        lines.append(line)
+    text = "\n".join(lines)
     count = sum(map(int, re.findall(r"(\d+)\s*个文件(?:未能|无法|未)读取", text)))
     missing = bool(
         count
@@ -59,6 +86,7 @@ def parse(body):
         missing=missing,
         count=count,
         gaps=gaps,
+        **({"advice": advice} if advice else {}),
         risk=risk,
         uncertain=uncertain,
         approval=approval,

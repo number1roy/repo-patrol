@@ -110,6 +110,16 @@ def requeue(db, ids, apply):
                 continue
             selected.append(n)
             if apply:
+                if (
+                    rev.get("failure") == "差异核对失败"
+                    and db.execute(
+                        "select 1 from sqlite_master where type='table' and name='pending_pages'"
+                    ).fetchone()
+                ):
+                    db.execute(
+                        "delete from pending_pages where num=? and sig=?",
+                        (n, rev.get("cache_signature", rev.get("signature"))),
+                    )
                 rev["failures"] = 1
                 rev.pop("retry_after", None)
                 rev.update(execution="待续检", complete=False, manual_retry_at=v.iso())

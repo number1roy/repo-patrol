@@ -325,3 +325,22 @@ class Recovery(unittest.TestCase):
             install.activate(self.src)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(plistlib.loads(path.read_bytes()), job)
+
+    def test_requeue_discards_only_current_bad_pages(self):
+        db = self.connect(self.db)
+        data = ops.v.read(db, "7")
+        data["versions"]["abc"].update(failure="差异核对失败", signature="target")
+        ops.v.save(db, "7", data)
+        with db:
+            db.execute(
+                "create table pending_pages(num text,sig text,page integer,body text)"
+            )
+            db.executemany(
+                "insert into pending_pages values(?,?,1,'[]')",
+                [("7", "target"), ("8", "target"), ("7", "other")],
+            )
+        self.invoke(self.src, "retry", "7", "--apply")
+        self.assertEqual(
+            set(db.execute("select num,sig from pending_pages")),
+            {("8", "target"), ("7", "other")},
+        )

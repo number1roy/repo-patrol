@@ -14,3 +14,10 @@ blocking_labels = ["stat/needs-squash", "docs-ci-pipeline-failed"]
 recipients = []
 # approval_bot = "approval-bot"
 # tags = ["bug", "feature", "question", "rfc", "kind/task"]
+
+# 仅展示起点前近期更新的开放 PR，不评论、不进入 AI 队列。
+include_active_legacy_pr = false
+legacy_active_days = 14
+legacy_read_only = true
+# 补充等待标签。内置 pr-audit-failed 始终阻止放行。
+waiting_labels = []

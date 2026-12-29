@@ -22,6 +22,8 @@ def classify(exc):
 
 def failure(v, exc, now):
     v.setdefault("first_failure", now.isoformat())
+    v["fault"] = getattr(exc, "detail", dict(stage="本地复核", code=classify(exc)))
+
     v.update(
         last_failure=now.isoformat(),
         failure=classify(exc),
@@ -38,6 +40,11 @@ def reset(v):
     for k in (
         "failure",
         "first_failure",
+        "fault",
+        "evidence_items",
+        "evidence_stats",
+        "incomplete_reasons",
+        "gate_version",
         "last_failure",
         "retry_after",
         "analysis_runs",

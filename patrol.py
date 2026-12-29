@@ -40,6 +40,8 @@ MINUTE = h.timedelta(minutes=1)
 DEADLINE = None
 LARGE_REMAINING = 300
 METRICS = None
+OPTIONS = cfg.CFG
+EXTRA = False
 
 
 @contextlib.contextmanager
@@ -61,7 +63,9 @@ def analysis_window(p, version):
             before - 180,
             started
             + (
-                LARGE_REMAINING
+                240
+                if EXTRA
+                else LARGE_REMAINING
                 if large
                 else (480 if version.get("deferrals", 0) >= 2 else 300)
             ),
@@ -143,6 +147,10 @@ def scan(db, end, full=False):
     full = full or not last or get(db, "full") != end.date().isoformat()
     floor = h.START if full else h.stamp(last) - 120 * MINUTE
     touched = set()
+    legacy = {}
+    cutoff = end - h.timedelta(days=OPTIONS.get("legacy_active_days", 14))
+    watch = OPTIONS.get("include_active_legacy_pr", False)
+
     excluded = excluded_pulls(db)
     details = json.loads(get(db, "skip_details") or "{}")
     for kind in ["issues", "pulls"]:
@@ -159,6 +167,21 @@ def scan(db, end, full=False):
                     if not full and previous and updated > previous:
                         raise ValueError("updated order")
                     previous = updated
+                    if (
+                        watch
+                        and kind == "pulls"
+                        and n.isdecimal()
+                        and n not in excluded
+                        and h.stamp(item["created_at"]) < h.START
+                        and updated >= cutoff
+                        and item.get("state", "").casefold() in ("open", "ready")
+                        and not item.get("draft")
+                    ):
+                        legacy[n] = dict(
+                            updated=updated.isoformat(),
+                            title=item.get("title", ""),
+                            status="待确认",
+                        )
                     if h.in_window(item["created_at"], h.START, end):
                         if item.get("title"):
                             db.execute(
@@ -183,8 +206,19 @@ def scan(db, end, full=False):
                                     "reason", "用户指定跳过"
                                 )
                                 store_decision(db, n, data, SKIP, reason)
-            if not full and previous and previous < floor:
+            if (
+                not full
+                and previous
+                and previous
+                < (min(floor, cutoff) if watch and kind == "pulls" else floor)
+            ):
                 break
+    if watch:
+        prior = json.loads(get(db, "历史跟踪") or "{}")
+        for n, entry in legacy.items():
+            if prior.get(n, {}).get("updated") == entry["updated"]:
+                entry.update(prior[n])
+    put(db, "历史跟踪", dump(legacy))
     put(db, "touched", dump(sorted(touched)))
     put(db, "scan", end.isoformat())
     if full:
@@ -380,22 +414,25 @@ def revision(d, sha, created):
     return versions.setdefault(sha, {"first": iso(), "attempts": []})
 
 
-def gates(p, quality):
-    if quality != "通过":
-        return (FIX if quality == "修改" else MANUAL), "代码" + quality
-    m = p.get("mergeable_state") or {}
+def ci_status(p):
     labels = h.names(p)
+    m = p.get("mergeable_state") or {}
     if "ci-pipeline-failed" in labels or m.get("ci_state_passed") is False:
-        return CI, "主 CI 失败，等待重跑"
+        return "主 CI 失败，等待重跑"
     if (
         "ci-pipeline-running" in labels
-        or "docs-ci-pipeline-running" in labels
         or m.get("ci_state_passed") is not True
         or not labels.intersection(
-            cfg.CFG.get("ci_success", ["ci-pipeline-passed", "ci-pipeline-success"])
+            OPTIONS.get("ci_success", ["ci-pipeline-passed", "ci-pipeline-success"])
         )
     ):
-        return CI, "等待主 CI 最终成功证据"
+        return "等待主 CI 最终成功证据"
+    return "通过"
+
+
+def platform(p):
+    m = p.get("mergeable_state") or {}
+    labels = h.names(p)
     failed = [
         k
         for k in (
@@ -412,18 +449,69 @@ def gates(p, quality):
         )
         if m.get(k) is not True
     ]
-    failed += sorted(
-        labels.intersection(
-            cfg.CFG.get(
-                "blocking_labels", ["stat/needs-squash", "docs-ci-pipeline-failed"]
-            )
-        )
-    )
+    block = {"pr-audit-failed", "stat/needs-squash", "docs-ci-pipeline-failed"} | {
+        x.casefold() for x in OPTIONS.get("blocking_labels", [])
+    }
+    wait = {"docs-ci-pipeline-running", "pr-audit-running"} | {
+        x.casefold() for x in OPTIONS.get("waiting_labels", [])
+    }
+    failed += sorted(labels & block)
     if m.get("status_without_user_auth") is not True or p.get("mergeable") is not True:
         failed.append("合入条件未满足")
-    if failed:
-        return MANUAL, "待确认 " + ", ".join(failed)
-    return READY, "代码及门禁通过，由有权限的维护者决定"
+    waiting = sorted(labels & wait)
+    ci = ci_status(p)
+    issues = ([ci] if ci != "通过" else []) + failed + waiting
+    if issues:
+        return (
+            CI if ci != "通过" or (waiting and not failed) else MANUAL
+        ), "待确认 " + ", ".join(issues)
+    return READY, "平台门禁通过"
+
+
+def gates(p, quality):
+    if quality != "通过":
+        return (FIX if quality == "修改" else MANUAL), "代码" + quality
+    state, reason = platform(p)
+    return (
+        (READY, "代码及门禁通过，由有权限的维护者决定")
+        if state == READY
+        else (state, reason)
+    )
+
+
+def watch_status(p):
+    state, reason = platform(p)
+    return "平台门禁满足，待维护者确认" if state == READY else reason
+
+
+def track_legacy(db, excluded):
+    # No work rows, trigger paths, AI or remote writes for pre-start items.
+    items = json.loads(get(db, "历史跟踪") or "{}")
+    for n in sorted(items, key=lambda x: items[x].get("checked", ""))[:20]:
+        if remaining() < 350:
+            break
+        if n in excluded or not n.isdecimal():
+            continue
+        item = items[n]
+        try:
+            p = h.api(f"{h.ROOT}/pulls/{n}")
+            if str(p.get("number")) != n:
+                raise ValueError("PR 编号不符")
+            if p.get("state") not in ("open", "ready") or p.get("draft"):
+                del items[n]
+                continue
+            item.update(status=watch_status(p), sha=p["head"]["sha"][:10])
+        except (
+            KeyError,
+            TypeError,
+            RuntimeError,
+            ValueError,
+            OSError,
+            subprocess.SubprocessError,
+        ):
+            item.update(status="读取失败，待复查")
+        item["checked"] = iso()
+    put(db, "历史跟踪", dump(items))
 
 
 def partial(body):
@@ -590,6 +678,7 @@ def assess(db, n, p, report, notes, old):
         db, sha, source_repo(), lambda seconds: remaining() > seconds + 70
     )
     coverage["context_files"] = []
+    coverage.update(context_attempts=0, context_success=0, pending_batches=[])
     coverage["context_pending"] = {}
     coverage["context_exhausted"] = {}
 
@@ -669,6 +758,12 @@ def assess(db, n, p, report, notes, old):
                             )
             if not cached:
                 extra = context.batch(batch, files)
+                if due:
+                    previous_files = set(saved.get("pending", {}))
+                    coverage["context_attempts"] += len(previous_files)
+                    coverage["context_success"] += len(
+                        previous_files.intersection(extra)
+                    )
                 coverage["context_files"] = sorted(
                     set(coverage["context_files"]) | extra.keys()
                 )
@@ -740,6 +835,7 @@ def assess(db, n, p, report, notes, old):
             if saved.get("pending"):
                 due = saved.get("retry_at")
                 if due:
+                    coverage["pending_batches"].append(len(results) + 1)
                     coverage["context_pending"].update(saved["pending"])
                     coverage["context_retry_at"] = min(
                         due, coverage.get("context_retry_at", due)
@@ -759,6 +855,7 @@ def assess(db, n, p, report, notes, old):
         coverage=coverage,
         report=parsed,
         **aggregate,
+        **engine.provenance(parsed, results, checks, sha, coverage, aggregate),
         execution="成功",
         settled=True,
         findings=findings(notes),
@@ -900,7 +997,10 @@ def _pull(db, n, audit=False, only_poll=False):
     d = read(db, n)
     p = h.detail(path, n)
 
-    def setstate(status, why):
+    def setstate(status, why, observed=None):
+        d.pop("approval_watch", None)
+        if status == SKIP and why in ("approved + lgtm", "审批表已满足"):
+            d["approval_watch"] = watch_status(observed or p)
         return decision(db, n, d, status, why)
 
     if h.skip_reason(p):
@@ -1074,12 +1174,12 @@ def _pull(db, n, audit=False, only_poll=False):
                 if saved.get("sig") == sig and saved["coverage"] != v.get("coverage"):
                     v.update(coverage=saved["coverage"], progress=iso())
                 advanced = v.get("coverage", {}).get("finished", 0) > v["started_with"]
-                v["deferrals"] = v.get("deferrals", 0) + 1
+                v["deferrals"] = v.get("deferrals", 0) + int(not EXTRA)
                 v["deferred_since"] = v.get("deferred_since") or iso()
                 if advanced:
                     v["deferred_since"] = iso()
                     v["stalled"] = 0
-                else:
+                elif not EXTRA:
                     v["stalled"] = v.get("stalled", 0) + 1
                 v["defer_reason"] = str(pause) or (
                     "本轮预算" if remaining() < 340 else "单项时间配额"
@@ -1119,8 +1219,9 @@ def _pull(db, n, audit=False, only_poll=False):
             if latest_notes != [note_key(c) for c in notes]:
                 return setstate(WAIT, "检视期间讨论变化，下一轮复核")
             if h.skip_reason(latest):
-                return setstate(SKIP, h.skip_reason(latest))
+                return setstate(SKIP, h.skip_reason(latest), latest)
             p = latest
+            v.pop("fault", None)
             if v.pop("failure", None):
                 v.update(recoveries=v.get("recoveries", 0) + 1, recovered=iso())
             v.pop("retry_after", None)
@@ -1142,8 +1243,7 @@ def _pull(db, n, audit=False, only_poll=False):
         else:
             v["cache_hits"] = v.get("cache_hits", 0) + 1
         v["safety_version"] = "2.4"
-        gate, why = gates(p, "通过")
-        v.update(gate=why, ci="待确认" if gate == CI else "通过")
+        v.update(gate=platform(p)[1], ci=ci_status(p), gate_version="2.7")
         if not v.get("complete") and v.get("execution") == "成功":
             v["validation"] = "待补材料"
         conclusion = verdict.resolve(v, fixes_verified(old, v, sha), MANUAL, FIX)
@@ -1179,7 +1279,7 @@ def _pull(db, n, audit=False, only_poll=False):
     fresh = h.comments(path)
     last = h.detail(path, n)
     if h.skip_reason(last) or approved(last, fresh):
-        return setstate(SKIP, h.skip_reason(last) or "审批表已满足")
+        return setstate(SKIP, h.skip_reason(last) or "审批表已满足", last)
     if last["head"]["sha"] != sha or [(c["id"], c["body"]) for c in fresh] != [
         (c["id"], c["body"]) for c in history
     ]:
@@ -1218,13 +1318,41 @@ def queue_priority(ver):
     )
 
 
+def spare_round(db, metrics, record):
+    global EXTRA
+    queue = []
+    for n in metrics["延后原因"]:
+        d = read(db, n)
+        rev = d.get("versions", {}).get(d.get("sha"), {})
+        if (
+            d.get("status") == READ
+            and rev.get("execution") == "待续检"
+            and rev.get("coverage", {}).get("finished")
+        ):
+            queue.append((rev.get("last_extra", ""), n))
+    for _, n in sorted(queue)[:3]:
+        if remaining() < 540:
+            break
+        d = read(db, n)
+        d["versions"][d["sha"]]["last_extra"] = iso()
+        save(db, n, d)
+        metrics["追加续检"].append(n)
+        EXTRA = True
+        try:
+            record(n, "追加")
+        finally:
+            EXTRA = False
+
+
 def batch(db, end, log, audit=False, metrics=None):
     if metrics is None:
         metrics = counters()
     metrics.update({"分析": [0, 0], "条目": {}, "补读": [], "恢复": [], "技术异常": []})
     metrics.update(
         {
-            "口径": "2.6",
+            "口径": "2.7",
+            "证据归因": {},
+            "追加续检": [],
             "预算中断": 0,
             "分析格式失败": 0,
             "执行完成": [0, 0],
@@ -1315,7 +1443,7 @@ def batch(db, end, log, audit=False, metrics=None):
         old = prior.get("versions", {}).get(prior.get("sha"), {})
         started = time.monotonic()
         try:
-            result = pull(db, n, audit, phase == "回读")
+            result = pull(db, n, audit, phase in ("回读", "追加"))
         finally:
             metrics["条目耗时"][phase + " " + n] = round(time.monotonic() - started, 2)
         d = read(db, n)
@@ -1338,10 +1466,20 @@ def batch(db, end, log, audit=False, metrics=None):
             ).get("review_count", 0)
             if ran:
                 metrics["条目"][n] = status
-                metrics["复核"][1] += 1
-                metrics["执行完成"][1] += 1
+                if phase == "追加" and n in metrics["延后原因"]:
+                    metrics["续检中"] -= 1
+                    metrics["延后原因"].pop(n)
+                    metrics["未启动批次"] -= int(
+                        not old.get("coverage", {}).get("finished")
+                    )
+                else:
+                    metrics["复核"][1] += 1
+                    metrics["执行完成"][1] += 1
                 if v.get("execution") == "成功" and v.get("settled"):
                     metrics["执行完成"][0] += 1
+                    for key, val in v.get("evidence_stats", {}).items():
+                        totals = metrics["证据归因"]
+                        totals[key] = totals.get(key, 0) + val
                     metrics["代码覆盖"][1] += 1
                     metrics["代码覆盖"][0] += int(v.get("code_reviewed", False))
                     metrics["证据充分"][1] += 1
@@ -1369,7 +1507,15 @@ def batch(db, end, log, audit=False, metrics=None):
             ).get("cache_hits", 0):
                 metrics["结论复用"] += 1
             if ran and v.get("failure") and v.get("execution") == "失败":
-                errors.append("PR " + n + " " + v["failure"])
+                errors.append(
+                    "PR "
+                    + n
+                    + " "
+                    + v["failure"]
+                    + " "
+                    + v.get("fault", {}).get("code", "")
+                )
+                log("未恢复技术异常", n, v.get("fault", {}))
             if v.get("recovered") and v["recovered"] != old.get("recovered"):
                 metrics["恢复"].append(n)
             coverage = v.get("coverage", {})
@@ -1479,6 +1625,13 @@ def batch(db, end, log, audit=False, metrics=None):
                 metrics["等待秒"] += round(delay, 1)
                 time.sleep(delay)
                 record(n, "回读")
+    if not audit and mode:
+        if OPTIONS.get("include_active_legacy_pr", False):
+            with guard("历史只读跟踪"):
+                track_legacy(db, excluded)
+        if DEADLINE is not None:
+            with guard("追加续检"):
+                spare_round(db, metrics, record)
     log(
         "本轮状态变化",
         [

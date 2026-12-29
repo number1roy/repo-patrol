@@ -18,7 +18,7 @@ def flags(samples, rows, now, out=None):
         return total
 
     def no_review(m):
-        if m.get("口径") in ("2.5", "2.6"):
+        if m.get("口径") in ("2.5", "2.6", "2.7"):
             return m.get("复核失败", 0) > 0 and not m.get("执行完成", [0, 0])[0]
         return m.get("复核", [0, 0])[1] > 0 and not m["复核"][0]
 
@@ -53,6 +53,8 @@ def flags(samples, rows, now, out=None):
             continue
         age = (now - r.get("progress", r["date"])).total_seconds() / 3600
         key = r["n"]
+        if r.get("fault"):
+            alarms["故障/" + key] = f"未恢复 · #{key} {r['fault']}"
         if r["status"] == "需要人工确认" and age >= 48:
             alarms[key] = f"重点 · #{key} 人工确认已停滞 48 小时"
         elif age >= 24:
@@ -111,14 +113,14 @@ def changes(db, current, now):
 
 
 def activity(samples):
-    current = [m for m in samples if m.get("口径") in ("2.4", "2.5", "2.6")]
+    current = [m for m in samples if m.get("口径") in ("2.4", "2.5", "2.6", "2.7")]
     if not current:
         return ""
 
     def count(k):
         return sum(m.get(k, 0) for m in current)
 
-    latest = [m for m in current if m.get("口径") in ("2.5", "2.6")]
+    latest = [m for m in current if m.get("口径") in ("2.5", "2.6", "2.7")]
 
     def ratio(key):
         ok = sum(x[key][0] for x in latest)
@@ -131,6 +133,17 @@ def activity(samples):
             f"<p>复核执行完成 {ratio('执行完成')}　代码覆盖完整 {ratio('代码覆盖')}　证据充分 {ratio('证据充分')}　建议合入 {count('合入建议')} 次</p>"
             f"<p>预算中断 {count('预算中断')} 次　未完成首批 {count('未启动批次')} 次　AI 调用 {count('AI秒'):.0f} 秒　等待回读 {count('等待秒'):.0f} 秒　格式错误 {sum(len(m.get('格式诊断', [])) for m in latest)} 次　即时恢复 {sum(len(m.get('格式恢复', [])) for m in latest)} 次</p>"
         )
+        traced = [m for m in latest if m.get("口径") == "2.7"]
+        if traced:
+            stats = Counter()
+            for m in traced:
+                stats.update(m.get("证据归因", {}))
+            total = sum(m["执行完成"][0] for m in traced)
+
+            def fraction(key, den):
+                return f"{stats[key]}/{den}" if den else "暂无"
+
+            detail += f"""<p>证据归因（V2.7 起，按完成次数）　原始报告缺口 {fraction("报告缺口", total)}　本机新增缺口 {fraction("本机新增缺口", total)}　必要证据无缺口 {fraction("必要证据无缺口", total)}　报告放行但本机未通过 {fraction("报告放行但本机未通过", total)}　新增阻塞项 {stats["新增阻塞项"]} 项　上下文重试读取成功 {fraction("补读成功", stats["补读尝试"])}　追加续检 {sum(len(m.get("追加续检", [])) for m in traced)} 次</p>"""
         reasons = Counter(
             label
             for m in latest
@@ -174,7 +187,7 @@ def panel(runs, rows, now, out):
     )
     legacy = (
         ""
-        if latest.get("口径") in ("2.5", "2.6")
+        if latest.get("口径") in ("2.5", "2.6", "2.7")
         else "旧口径复核完整 " + rate("复核") + "　"
     )
     return (
@@ -196,9 +209,9 @@ def summary(rows, start, now, runs):
     restored = set()
     recovered = set()
     history = samples(runs)
-    modern = any(m.get("口径") in ("2.4", "2.5", "2.6") for m in history)
+    modern = any(m.get("口径") in ("2.4", "2.5", "2.6", "2.7") for m in history)
     for sample in history:
-        if not modern or sample.get("口径") in ("2.4", "2.5", "2.6"):
+        if not modern or sample.get("口径") in ("2.4", "2.5", "2.6", "2.7"):
             outcomes.update(sample.get("条目", {}))
         restored.update(sample.get("补读", []))
         recovered.update(sample.get("恢复", []))

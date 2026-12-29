@@ -38,7 +38,21 @@ def load(path):
     c["start"] = t.astimezone(TZ)
     if type(c.get("write", False)) != bool:
         raise ValueError("write 必须为布尔值")
-    for key in ("ci_success", "blocking_labels", "tags", "recipients"):
+    if (
+        type(c.get("include_active_legacy_pr", False)) is not bool
+        or c.get("legacy_read_only", True) is not True
+    ):
+        raise ValueError("历史 PR 仅支持只读跟踪")
+    days = c.get("legacy_active_days", 14)
+    if type(days) is not int or not 1 <= days <= 90:
+        raise ValueError("legacy_active_days 必须为 1 到 90 的整数")
+    for key in (
+        "ci_success",
+        "blocking_labels",
+        "waiting_labels",
+        "tags",
+        "recipients",
+    ):
         if key in c and (
             not isinstance(c[key], list)
             or not all(

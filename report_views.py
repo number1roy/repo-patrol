@@ -148,6 +148,33 @@ def live_view(db, now, rows, runs, out, scan):
         else None
     )
     body += monitoring.panel(runs, rows, now, out)
+    import json
+
+    legacy = (
+        json.loads(v.get(db, "历史跟踪") or "{}")
+        if v.OPTIONS.get("include_active_legacy_pr")
+        else {}
+    )
+    watch = [
+        (r["n"], r["title"], r["approval_watch"], r["updated"])
+        for r in rows
+        if r.get("approval_watch")
+    ]
+    excluded = v.excluded_pulls(db)
+    older = [
+        (n, d["title"], d["status"], d.get("checked", "待刷新"))
+        for n, d in legacy.items()
+        if n not in excluded
+    ]
+    for title, items in [
+        ("审批已满足 · 只读跟踪", watch),
+        ("起点前活跃 PR · 只读跟踪", older),
+    ]:
+        if items:
+            body += f"<section><h2>{title}（{len(items)}）</h2><p>仅展示平台状态，未据此给出合入建议。</p>"
+            for n, label, status, checked in items:
+                body += f'<p><a href="{e(v.URL)}pull/{e(n)}">#{e(n)}</a>　{e(label)}　{e(status)}　<small>{e(checked)}</small></p>'
+            body += "</section>"
     import skip_pr
 
     meta = skip_pr.entries(db)

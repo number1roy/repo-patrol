@@ -122,6 +122,100 @@ def canonical(text):
     return text
 
 
+def provenance(parsed, results, checks, sha, coverage, aggregate):
+    items = []
+
+    def record(source, text, group, batch=None, state="待补充"):
+        key = canonical(text)
+        category = next(
+            (
+                name
+                for name, pattern in [
+                    ("上下文", "源码|上下文|调用链|完整实现"),
+                    ("性能", "性能|耗时|吞吐|延迟"),
+                    ("测试", "测试|回归|用例|实测"),
+                ]
+                if re.search(pattern, text)
+            ),
+            "正确性",
+        )
+        items.append(
+            dict(
+                source=source,
+                text=text,
+                group=group,
+                batch=batch,
+                sha=sha,
+                category="上下文" if group == "上下文缺失" else category,
+                blocking=group != "建议材料" and state != "已验证",
+                state=state,
+                automatic=group == "上下文缺失"
+                and batch in coverage.get("pending_batches", []),
+            )
+        )
+        return key
+
+    original = set()
+    local = set()
+    for gap in parsed["gaps"]:
+        original.add(
+            record(
+                "原始报告",
+                gap,
+                "上下文缺失"
+                if re.search("源码|上下文|完整代码|完整实现|调用链", gap)
+                else "必要证据",
+            )
+        )
+    for text in parsed.get("advice", []):
+        record("原始报告", text, "建议材料", state="可选")
+    for batch, r in enumerate(results, 1):
+        for group in ("上下文缺失", "必要证据", "建议材料", "待补证据"):
+            for text in r.get(group, []):
+                key = record(
+                    "本机复核",
+                    text,
+                    group,
+                    batch,
+                    "可选" if group == "建议材料" else "待补充",
+                )
+                if group != "建议材料":
+                    local.add(key)
+    for ref, fix in checks.items():
+        record(
+            "历史整改", ref + " " + fix.get("text", ""), "历史整改", state=fix["status"]
+        )
+    reasons = []
+    for flag, label in [
+        (parsed.get("missing"), "报告未覆盖"),
+        (parsed.get("uncertain"), "报告结论不确定"),
+        (not aggregate["code_reviewed"], "代码未覆盖"),
+        (aggregate["conflicts"], "整改冲突"),
+        (not all(r["完整"] for r in results), "批次未核实"),
+        (original, "原始报告缺口"),
+        (local, "本机材料缺口"),
+    ]:
+        if flag:
+            reasons.append(label)
+    stats = {
+        "报告缺口": int(bool(original or parsed.get("missing"))),
+        "本机新增缺口": int(bool(local - original)),
+        "新增阻塞项": len(local - original),
+        "报告放行但本机未通过": int(
+            bool(parsed.get("approval"))
+            and (
+                not aggregate["complete"]
+                or aggregate["quality"] != "通过"
+                or any(i["blocking"] for i in items)
+            )
+        ),
+        "必要证据无缺口": int(not aggregate["materials"]["必要证据"]),
+        "补读尝试": coverage.get("context_attempts", 0),
+        "补读成功": coverage.get("context_success", 0),
+    }
+    return dict(evidence_items=items, evidence_stats=stats, incomplete_reasons=reasons)
+
+
 def combine(parsed, results, coverage):
     # A suggestion cannot cancel a required item; no model vote overrides a blocker.
     groups = {"必要证据": {}, "上下文缺失": {}, "建议材料": {}}
@@ -139,6 +233,8 @@ def combine(parsed, results, coverage):
             else "必要证据",
             gap,
         )
+    for text in parsed.get("advice", []):
+        add("建议材料", text)
     for result in results:
         for group in groups:
             for text in result.get(group, []):

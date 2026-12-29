@@ -112,6 +112,113 @@ def rebuild(f, p, repo=None):
     return diff
 
 
+class PageError(ValueError):
+    def __init__(self, code, message, page, cached):
+        super().__init__(message)
+        self.detail = dict(stage="文件采集", code=code, page=page, cached=cached)
+
+
+def confirm_paths(p, names, budget):
+    base = ((p or {}).get("base") or {}).get("sha")
+    head = ((p or {}).get("head") or {}).get("sha")
+    if not all(
+        isinstance(x, str) and re.fullmatch("[0-9a-f]{40}", x) for x in (base, head)
+    ):
+        return False
+    budget(155)
+    data = h.api(f"{h.ROOT}/compare/{base}...{head}")
+    if not isinstance(data, dict) or data.get("truncated") is not False:
+        return False
+    if (data.get("base_commit") or {}).get("sha", base) != base:
+        return False
+    files = data.get("files")
+    return (
+        isinstance(files, list)
+        and len(files) == len(names)
+        and all(isinstance(f, dict) and valid_path(f.get("filename")) for f in files)
+        and {f["filename"] for f in files} == names
+    )
+
+
+def file_pages(n, p, budget, db, signature, persist):
+    expected = (p or {}).get("changed_files")
+    if expected is not None:
+        expected = int(expected)
+    seen = set()
+    previous = None
+    used_cache = False
+    for page in range(1, 501):
+        prior = (
+            db.execute(
+                "select body from pending_pages where num=? and sig=? and page=?",
+                (n, signature, page),
+            ).fetchone()
+            if persist
+            else None
+        )
+        used_cache |= bool(prior)
+
+        def fail(code, message):
+            if persist:
+                with db:
+                    db.execute(
+                        "delete from pending_pages where num=? and sig=?",
+                        (n, signature),
+                    )
+            raise PageError(code, message, page, used_cache)
+
+        if prior:
+            try:
+                rows = json.loads(prior[0])
+            except (ValueError, TypeError):
+                fail("PAGE_CACHE_INVALID", "分页缓存损坏")
+        else:
+            budget(50)
+            rows = h.api(f"{h.ROOT}/pulls/{n}/files?per_page=100&page={page}")
+        if not isinstance(rows, list) or any(
+            not isinstance(f, dict) or not valid_path(f.get("filename")) for f in rows
+        ):
+            fail("FILE_LIST_INVALID", "文件列表或路径无效")
+        names = {f["filename"] for f in rows}
+        if len(names) != len(rows):
+            fail("PAGE_DUPLICATE", "单页文件重复")
+        if names & seen:
+            if rows == previous:
+                if expected is None and confirm_paths(p, seen, budget):
+                    return
+                fail("PAGE_REPEATED", "文件分页重复")
+            fail("PAGE_OVERLAP", "文件分页部分重复")
+        seen.update(names)
+        if not seen:
+            fail("FILES_EMPTY", "无可读文件")
+        if expected is not None and (
+            len(seen) > expected or (len(rows) < 100 and len(seen) != expected)
+        ):
+            fail("COUNT_MISMATCH", "文件数不符")
+        done = len(rows) < 100 or len(seen) == expected
+        if len(rows) > 100 and expected is None:
+            if not confirm_paths(p, seen, budget):
+                fail("COUNT_UNVERIFIED", "超长分页未能独立核对")
+            done = True
+        if persist:
+            with db:
+                if done:
+                    db.execute(
+                        "delete from pending_pages where num=? and sig=? and page>?",
+                        (n, signature, page),
+                    )
+                if not prior and (page > 1 or len(rows) >= 100):
+                    db.execute(
+                        "insert or replace into pending_pages values(?,?,?,?)",
+                        (n, signature, page, json.dumps(rows, ensure_ascii=False)),
+                    )
+        yield rows
+        if done:
+            return
+        previous = rows
+    fail("PAGE_LIMIT", "文件分页超限")
+
+
 def collect(n, p, budget, db=None, signature="", repo=None):
     result = {}
     missing = {}
@@ -130,32 +237,9 @@ def collect(n, p, budget, db=None, signature="", repo=None):
             db.execute(
                 "delete from pending_pages where num=? and sig<>?", (n, signature)
             )
-    for page in range(1, 501):
-        prior = (
-            db.execute(
-                "select body from pending_pages where num=? and sig=? and page=?",
-                (n, signature, page),
-            ).fetchone()
-            if persist
-            else None
-        )
-        if prior:
-            rows = json.loads(prior[0])
-        else:
-            budget(50)
-            rows = h.api(f"{h.ROOT}/pulls/{n}/files?per_page=100&page={page}")
-        if not isinstance(rows, list):
-            raise ValueError("文件列表无效")
-        if persist and not prior and (page > 1 or len(rows) >= 100):
-            with db:
-                db.execute(
-                    "insert or replace into pending_pages values(?,?,?,?)",
-                    (n, signature, page, json.dumps(rows, ensure_ascii=False)),
-                )
+    for rows in file_pages(n, p, budget, db, signature, persist):
         for f in rows:
             name = f["filename"]
-            if not valid_path(name) or name in seen:
-                raise ValueError("文件分页重复或路径无效")
             seen.add(name)
             patch = f.get("patch")
             diff = patch.get("diff") if isinstance(patch, dict) else patch
@@ -240,18 +324,6 @@ def collect(n, p, budget, db=None, signature="", repo=None):
                 restored.append(name)
             result[name] = diff
         pages += 1
-        if len(rows) < 100:
-            break
-    else:
-        raise ValueError("文件分页超限")
-    if not seen:
-        raise ValueError("无可读文件")
-    if (
-        p
-        and p.get("changed_files") is not None
-        and len(seen) != int(p["changed_files"])
-    ):
-        raise ValueError("文件数不符")
     return result, dict(
         total=len(seen),
         read=len(result),

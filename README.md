@@ -4,7 +4,15 @@ Repo Patrol 为多个 GitCode 仓库提供独立的 Issue 分流、PR 检视、�
 
 当前适配 GitCode 的接口、门禁和检视机器人协议。项目可托管在 GitHub，运行无需 GitHub Actions。定时调度使用 macOS 用户级 launchd。
 
-## v2.6.1 一键恢复
+## v2.7.0 巡检与跟踪
+
+新版本区分主 CI、平台门禁与本地检视质量。审查失败标签 `pr-audit-failed` 会阻止建议合入，`pr-audit-running` 表示等待。可用 TOML 的 `blocking_labels` 和 `waiting_labels` 补充项目规则。已满足审批条件的 PR 停止触发机器人，但看板继续单列平台状态。
+
+如需跟踪扫描起点之前的开放 PR，将配置中的 `include_active_legacy_pr` 设为 true。默认回看最近 14 天，每轮最多刷新 20 个详情，按上次检查时间轮转。旧 PR 不进入常规工作队列，不做模型复核、不打标签、不评论。名单内 PR 不读取详情。详见[数据和指标说明](docs/ARCHITECTURE.md)。
+
+升级前备份项目，保留现有 TOML。旧结论在门禁重新核验后才可再次展示为建议合入。历史轮次保留原统计口径。已暂停的分页异常可在升级后用[指定 PR 重试](docs/RECOVERY.md)恢复。
+
+## 一键恢复
 
 [部署与恢复手册](docs/RECOVERY.md) · [架构与数据库](docs/ARCHITECTURE.md) · [版本记录](CHANGELOG.md)
 

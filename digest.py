@@ -137,7 +137,7 @@ def snapshot(db):
             gaps = current.get("gaps") or report["gaps"]
             if current.get("materials"):
                 for label, entries in current["materials"].items():
-                    if entries:
+                    if entries and not current.get("evidence_items"):
                         summary += f" · {label}（{len(entries)}） " + " / ".join(
                             entries
                         )
@@ -167,6 +167,23 @@ def snapshot(db):
             summary += f" · 连续延后 {current['deferrals']} 轮，连续无进展 {current.get('stalled', 0)} 轮"
         if current.get("last_format_issue"):
             summary += " · 输出校验 " + current["last_format_issue"]
+        fault = ""
+        if current.get("failure") and current.get("failures"):
+            f = current.get("fault", {})
+            fault = f"{f.get('stage', '复核')} {f.get('code', current['failure'])} · {current['failures']} 次"
+            if f.get("page"):
+                fault += (
+                    f" · 第 {f['page']} 页 · 缓存命中 {'是' if f['cached'] else '否'}"
+                )
+            fault += " · " + (
+                "重试耗尽，需人工处理" if current["failures"] >= 2 else "待重试"
+            )
+            summary += f" · {fault} · 首次 {current.get('first_failure', '未知')} · 最近 {current.get('last_failure', '未知')}"
+        if current.get("incomplete_reasons"):
+            summary += " · 未充分原因 " + "、".join(current["incomplete_reasons"])
+        for item in current.get("evidence_items", []):
+            batch = f" 第{item['batch']}批" if item["batch"] else ""
+            summary += f" · [{item['source']}{batch} / {item['group']} / {item['category']} / {item['state']} / {'阻塞' if item['blocking'] else '不阻塞'}{' / 本批安排补读' if item['automatic'] else ''}] {item['text']}"
         if current.get("execution"):
             summary += (
                 " · 执行 "
@@ -175,8 +192,12 @@ def snapshot(db):
                 + current.get("quality", "待核实")
                 + " · 证据 "
                 + current.get("validation", "待核实")
+                + " · 主 CI "
+                + current.get("ci", "待核实")
                 + " · 门禁 "
-                + current.get("gate", "待核实")
+                + current.get("gate", "待核实").replace(
+                    "代码及门禁通过，由有权限的维护者决定", "旧版门禁记录，待复查"
+                )
             )
         prior = v.blockers(d, sha)
         verified = v.fixes_verified(prior, current, sha)
@@ -189,6 +210,7 @@ def snapshot(db):
             or not current.get("settled")
             or not report.get("approval")
             or current.get("safety_version") != "2.4"
+            or current.get("gate_version") != "2.7"
         ):
             status = v.MANUAL
             info = "结论已失效，需重新核对版本、证据和整改记录"
@@ -263,6 +285,10 @@ def snapshot(db):
                     h.stamp(current.get("progress") or d.get("changed") or created),
                 ),
                 excluded=not issue and n in excluded,
+                fault=fault if status != v.SKIP else "",
+                approval_watch=d.get("approval_watch")
+                if not issue and n not in excluded and status == v.SKIP
+                else None,
                 changed=d.get("changed", ""),
                 versions=d.get("versions", {}),
                 previous=old,
@@ -506,7 +532,7 @@ def health(runs, start, now):
     stats = [run_state(s) for s in data]
     metrics = [m for s in data if (m := run_metrics(s))]
 
-    modern = [m for m in metrics if m.get("口径") in ("2.4", "2.5", "2.6")]
+    modern = [m for m in metrics if m.get("口径") in ("2.4", "2.5", "2.6", "2.7")]
 
     review_label = "V2.4 复核完整" if modern else "复核完整"
 
@@ -519,7 +545,7 @@ def health(runs, start, now):
 
     legacy = (
         ""
-        if any(m.get("口径") in ("2.5", "2.6") for m in modern)
+        if any(m.get("口径") in ("2.5", "2.6", "2.7") for m in modern)
         else review_label + " " + metric("复核") + "　"
     )
     first = max(start, h.hour_end(h.START))
