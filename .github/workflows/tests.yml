@@ -1,0 +1,30 @@
+name: Offline tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run offline suite
+        run: |
+          unset PATROL_CONFIG
+          bash -n Restore.command
+          bash -n Manage-Skips.command
+          python -B -W error::ResourceWarning -m unittest discover

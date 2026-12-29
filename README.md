@@ -4,6 +4,22 @@ Repo Patrol 为多个 GitCode 仓库提供独立的 Issue 分流、PR 检视、�
 
 当前适配 GitCode 的接口、门禁和检视机器人协议。项目可托管在 GitHub，运行无需 GitHub Actions。定时调度使用 macOS 用户级 launchd。
 
+## v2.6.1 一键恢复
+
+[部署与恢复手册](docs/RECOVERY.md) · [架构与数据库](docs/ARCHITECTURE.md) · [版本记录](CHANGELOG.md)
+
+在 macOS 上准备好 Python 3.12、Git、已登录的 GitCode 和 Codex CLI，将项目配置放在 `~/.config/repo-patrol/project.toml`。双击 **Restore.command** 即可重建看板、小时巡检和 17 点报告任务。默认只读。双击 **Manage-Skips.command** 管理项目的跳过名单。
+
+| 要做的事 | 在源码目录执行 |
+| --- | --- |
+| 本机原地恢复或首次部署 | `./Restore.command` |
+| 换机导入备份并部署 | `./Restore.command "$HOME/Backups/patrol-01"` |
+| 账号与环境自检 | `python3.12 -B ops.py doctor` |
+| 保存队列、回执与逐轮记录 | `python3.12 -B ops.py backup "$HOME/Backups/patrol-01"` |
+| 看哪些 PR 可以重试 | `python3.12 -B ops.py retry` |
+
+Python 命令需先导出 PATROL_CONFIG。备份包含私有数据，请保存在仓库外，配置文件另存。仅在空目标导入可信备份。原地恢复会切换至只读，重新开放写入需按手册显式启用。
+
 ## 快速试用
 
 准备 Python 3.12 和 Git。在仓库根目录执行离线测试，无需登录。
