@@ -135,7 +135,15 @@ def snapshot(db):
             if report["count"]:
                 summary += " · 机器人未读 " + str(report["count"]) + " 个文件"
             gaps = current.get("gaps") or report["gaps"]
-            if gaps:
+            if current.get("materials"):
+                for label, entries in current["materials"].items():
+                    if entries:
+                        summary += f" · {label}（{len(entries)}） " + " / ".join(
+                            entries
+                        )
+                if current.get("conflicts"):
+                    summary += " · 批次整改意见冲突，需人工确认"
+            elif gaps:
                 summary += " · 待补 " + " / ".join(gaps)
         if coverage:
             summary += f" · {coverage['size']} · 文件总数 {coverage['total']}，已读 {coverage['read']}，已分析 {len(coverage['analyzed'])}，补读 {len(coverage['restored'])}"
@@ -147,6 +155,18 @@ def snapshot(db):
                     summary += " · 最早补读 " + h.stamp(coverage["retry_at"]).strftime(
                         "%m-%d %H:%M"
                     )
+            summary += f" · 批次 {coverage['finished']}/{coverage['batches']} · 补充上下文 {len(coverage.get('context_files', []))} 个文件"
+            if coverage.get("context_retry_at"):
+                summary += (
+                    f" · 上下文待重试 {len(coverage['context_pending'])} 个文件，最早 "
+                    + h.stamp(coverage["context_retry_at"]).strftime("%m-%d %H:%M")
+                )
+            if coverage.get("context_exhausted"):
+                summary += f" · 上下文重试已达上限 {len(coverage['context_exhausted'])} 个文件，需人工补充"
+        if current.get("deferrals"):
+            summary += f" · 连续延后 {current['deferrals']} 轮，连续无进展 {current.get('stalled', 0)} 轮"
+        if current.get("last_format_issue"):
+            summary += " · 输出校验 " + current["last_format_issue"]
         if current.get("execution"):
             summary += (
                 " · 执行 "
@@ -256,6 +276,7 @@ def snapshot(db):
                 level=level(summary),
                 assessed=current.get("assessed"),
                 sent=(current.get("attempts") or [{}])[0].get("at"),
+                code_reviewed=current.get("code_reviewed", False),
                 complete=current.get("complete", False),
                 overdue=overdue,
                 remedy=remedied,
@@ -351,7 +372,7 @@ def view(db, scope="总览", now=None, email=False):
         if r["assessed"] and r["complete"]
     ]
     mean = f"{statistics.mean(durations):.1f} 分钟" if durations else "暂无样本"
-    stats += f"<p>新版按当前提交统计 · 已触发项完整复核 {ratio(len(durations), len(attempted))}　 ·　 平均复核耗时 {mean}</p>"
+    stats += f"<p>新版按当前提交统计 · 已触发项证据充分 {ratio(len(durations), len(attempted))}　 ·　 平均复核耗时 {mean}</p>"
     if runs:
         missing = []
         cur = max(start, h.hour_end(h.START))
@@ -485,7 +506,9 @@ def health(runs, start, now):
     stats = [run_state(s) for s in data]
     metrics = [m for s in data if (m := run_metrics(s))]
 
-    modern = [m for m in metrics if m.get("口径") == "2.4"]
+    modern = [m for m in metrics if m.get("口径") in ("2.4", "2.5", "2.6")]
+
+    review_label = "V2.4 复核完整" if modern else "复核完整"
 
     def metric(name):
         selected = modern if name == "复核" and modern else metrics
@@ -494,6 +517,11 @@ def health(runs, start, now):
             sum(x[name][1] for x in selected if name in x),
         )
 
+    legacy = (
+        ""
+        if any(m.get("口径") in ("2.5", "2.6") for m in modern)
+        else review_label + " " + metric("复核") + "　"
+    )
     first = max(start, h.hour_end(h.START))
     expected = max(0, int((h.hour_end(now) - first).total_seconds() // 3600) + 1)
     actual = len(
@@ -509,7 +537,7 @@ def health(runs, start, now):
     )
     return (
         f'<p class="sub">系统执行　完全成功 {stats.count("完全成功")}　部分成功 {stats.count("部分成功")}　执行失败 {stats.count("执行失败")}　·　启动 {rate(actual, expected)}　扫描完整 {rate(sum("两路分页完整" in s for s in data), len(data))}</p>'
-        f'<p class="sub">分项统计（仅含新版记录）　处理成功 {metric("处理")}　{"V2.4 " if modern else ""}复核完整 {metric("复核")}　分析执行 {metric("分析")}　接口成功 {metric("接口")}　报告生成 {metric("报告")}</p>'
+        f'<p class="sub">分项统计（仅含新版记录）　处理成功 {metric("处理")}　{legacy}分析执行 {metric("分析")}　接口成功 {metric("接口")}　报告生成 {metric("报告")}</p>'
         + monitoring.activity(metrics)
     )
 

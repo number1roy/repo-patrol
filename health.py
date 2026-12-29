@@ -17,14 +17,32 @@ def flags(samples, rows, now, out=None):
             total += 1
         return total
 
-    zero = streak(lambda x: x.get("复核", [0, 0])[1] > 0 and not x["复核"][0])
+    def no_review(m):
+        if m.get("口径") in ("2.5", "2.6"):
+            return m.get("复核失败", 0) > 0 and not m.get("执行完成", [0, 0])[0]
+        return m.get("复核", [0, 0])[1] > 0 and not m["复核"][0]
+
+    zero = streak(no_review)
+    if streak(lambda m: m.get("未启动批次", 0) > 0) >= 2:
+        alarms["排队"] = "警告 · 连续两轮有 PR 未完成首批分析，检查排队和耗时"
+    if streak(lambda m: bool(m.get("格式诊断"))) >= 2:
+        alarms["格式"] = "警告 · 连续两轮出现 AI 输出格式错误"
     if zero >= 2:
         alarms["复核"] = (
             "严重 · 连续三轮以上完整复核为零"
             if zero >= 3
             else "警告 · 连续两轮完整复核为零"
         )
-    if streak(lambda x: x.get("分析", [0, 0])[1] > 0 and not x["分析"][0]) >= 3:
+    if streak(lambda m: m.get("预算中断", 0) > 0) >= 2:
+        alarms["预算"] = "警告 · 连续两轮分析因预算中断，已安排续检"
+    if (
+        streak(
+            lambda x: (
+                x.get("分析", [0, 0])[1] > x.get("分析格式失败", 0) and not x["分析"][0]
+            )
+        )
+        >= 3
+    ):
         alarms["分析"] = "严重 · 连续三轮分析执行全部失败"
     if streak(lambda x: x.get("扫描") == [0, 1]) >= 2:
         alarms["扫描"] = "严重 · 连续两轮扫描失败"
@@ -93,14 +111,45 @@ def changes(db, current, now):
 
 
 def activity(samples):
-    current = [m for m in samples if m.get("口径") == "2.4"]
+    current = [m for m in samples if m.get("口径") in ("2.4", "2.5", "2.6")]
     if not current:
         return ""
 
     def count(k):
         return sum(m.get(k, 0) for m in current)
 
-    return f"<p>V2.4 实际分析批次 {sum(m.get('分析', [0, 0])[1] for m in current)}　批次复用 {count('批次复用')}　结论复用 {count('结论复用')}　续检完成 {count('续检完成')}　续检中 {count('续检中')}　复核失败 {count('复核失败')}</p>"
+    latest = [m for m in current if m.get("口径") in ("2.5", "2.6")]
+
+    def ratio(key):
+        ok = sum(x[key][0] for x in latest)
+        total = sum(x[key][1] for x in latest)
+        return f"{ok}/{total}" if total else "暂无"
+
+    detail = ""
+    if latest:
+        detail = (
+            f"<p>复核执行完成 {ratio('执行完成')}　代码覆盖完整 {ratio('代码覆盖')}　证据充分 {ratio('证据充分')}　建议合入 {count('合入建议')} 次</p>"
+            f"<p>预算中断 {count('预算中断')} 次　未完成首批 {count('未启动批次')} 次　AI 调用 {count('AI秒'):.0f} 秒　等待回读 {count('等待秒'):.0f} 秒　格式错误 {sum(len(m.get('格式诊断', [])) for m in latest)} 次　即时恢复 {sum(len(m.get('格式恢复', [])) for m in latest)} 次</p>"
+        )
+        reasons = Counter(
+            label
+            for m in latest
+            for labels in m.get("重算原因", {}).values()
+            for label in labels
+        )
+        if reasons:
+            detail += (
+                "<p>重算原因（可重叠） "
+                + "　".join(
+                    escape(label) + " " + str(n) for label, n in reasons.most_common()
+                )
+                + "</p>"
+            )
+        detail += f"<p>版本或讨论变化 {count('版本变化')} 次　每轮预算 50 分钟　平均处理 {sum(m.get('巡检秒', 0) for m in latest) / len(latest) / 60:.1f} 分钟</p>"
+    return (
+        detail
+        + f"<p>V2.4 起实际分析批次 {sum(m.get('分析', [0, 0])[1] for m in current)}　批次复用 {count('批次复用')}　结论复用 {count('结论复用')}　续检完成 {count('续检完成')}　续检中 {count('续检中')}　复核失败 {count('复核失败')}</p>"
+    )
 
 
 def panel(runs, rows, now, out):
@@ -116,13 +165,20 @@ def panel(runs, rows, now, out):
         "待核实"
         if not history
         else "异常"
-        if not latest["扫描"][0] or latest.get("技术异常")
+        if not latest["扫描"][0]
+        else "局部异常"
+        if latest.get("技术异常")
         else "正常"
         if "技术异常" in latest
         else "旧版记录，见分项"
     )
+    legacy = (
+        ""
+        if latest.get("口径") in ("2.5", "2.6")
+        else "旧口径复核完整 " + rate("复核") + "　"
+    )
     return (
-        f"<section><strong>系统运行　{system}</strong><p>上轮处理 {rate('处理')}　完整复核 {rate('复核')}　分析执行 {rate('分析')}　报告生成 {rate('报告')}</p>"
+        f"<section><strong>系统运行　{system}</strong><p>上轮处理 {rate('处理')}　{legacy}分析执行 {rate('分析')}　报告生成 {rate('报告')}</p>"
         + "".join(
             '<p style="color:#9b3415">' + escape(t) + "</p>" for t in alarms.values()
         )
@@ -140,9 +196,9 @@ def summary(rows, start, now, runs):
     restored = set()
     recovered = set()
     history = samples(runs)
-    modern = any(m.get("口径") == "2.4" for m in history)
+    modern = any(m.get("口径") in ("2.4", "2.5", "2.6") for m in history)
     for sample in history:
-        if not modern or sample.get("口径") == "2.4":
+        if not modern or sample.get("口径") in ("2.4", "2.5", "2.6"):
             outcomes.update(sample.get("条目", {}))
         restored.update(sample.get("补读", []))
         recovered.update(sample.get("恢复", []))
@@ -162,7 +218,7 @@ def summary(rows, start, now, runs):
     manual = sum(x == "需要人工确认" for x in outcomes.values())
     intervention = f"{manual}/{len(outcomes)}" if outcomes else "暂无"
     return (
-        ("<p>有效结论与人工确认仅统计 V2.4 实际复核。</p>" if modern else "")
+        ("<p>有效结论与人工确认仅统计 V2.4 起的实际复核。</p>" if modern else "")
         + f"<p>技术异常分类　{reasons}　人工确认（去重） {intervention}</p>"
         f"<h2>复核进展与积压</h2><p>本期有效结论（按 PR 去重） {rate}　补读成功 {len(restored)} 项　故障恢复 {len(recovered)} 项</p><p>当前开放 PR　{pending or '无'}　已分析文件 {str(count) + '/' + str(total) if total else '暂无'}</p><p>超过 {days} 天未推进　"
         + ("、".join("#" + escape(r["n"]) for r in aged) or "无")

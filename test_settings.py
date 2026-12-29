@@ -30,6 +30,26 @@ class ConfigTest(TestCase):
         self.assertNotEqual(a["state_dir"], b["state_dir"])
         self.assertNotEqual(a["output_dir"], b["output_dir"])
 
+    def test_project_review_focus(self):
+        for name in ("Alpha", "Beta"):
+            config = self.project(name, "team/" + name)
+            with config.open("a") as f:
+                f.write(f'focus = "{name} review"\n')
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import patrol; print(patrol.engine.TASK)",
+                ],
+                cwd=Path(__file__).resolve().parent,
+                env={**os.environ, "PATROL_CONFIG": str(config)},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn(name + " review", result.stdout)
+
     def test_safe_paths(self):
         for repo in [
             "org/..",
