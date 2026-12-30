@@ -239,3 +239,126 @@ class Incremental(unittest.TestCase):
         with patch.object(v.engine, "TASK", v.engine.TASK + " updated"):
             self.move()
         self.assertEqual(self.ask.call_count, 2)
+
+    def test_blocker_restored_before_retry(self):
+        self.files = [file("one.py")]
+        self.ask.side_effect = [dict(FIX, 完整=False, 上下文缺失=["调用点"]), OK]
+        with (
+            patch.object(v, "source_repo", return_value=self.t.root / "none"),
+            patch.object(
+                v.evidence, "content", side_effect=[RuntimeError("HTTP 503"), "new\n"]
+            ),
+        ):
+            self.assertEqual(self.t.step(11), v.FIX)
+            self.assertEqual(self.move(), v.MANUAL)
+        key = "a" * 40 + "/summary"
+        self.assertIn(key, self.ask.call_args.args[1][3])
+        self.assertEqual(self.version()["fixes"][key]["status"], "待核实")
+        self.assertEqual(self.t.step(60), v.MANUAL)
+
+    def test_missing_checkpoint_must_verify_held_blocker(self):
+        self.ask.return_value = FIX
+        self.t.step(11)
+        self.t.db.execute("delete from analysis_cache")
+        self.ask.side_effect = [v.ContinueNextHour(), OK]
+        self.assertEqual(self.move(), v.READ)
+        self.assertEqual(self.t.step(60), v.MANUAL)
+        self.assertIn("a" * 40 + "/summary", self.ask.call_args.args[1][3])
+
+    def test_verified_blocker_can_pass(self):
+        key = "a" * 40 + "/summary"
+        self.ask.side_effect = [
+            FIX,
+            dict(
+                OK,
+                历史整改="已验证",
+                逐条整改={key: dict(状态="已验证", 证据="one:1 边界已核实")},
+            ),
+        ]
+        self.t.step(11)
+        with patch.object(v.engine, "TASK", v.engine.TASK + " changed"):
+            self.assertEqual(self.move(), v.READY)
+        self.assertIn(key, self.ask.call_args.args[1][3])
+        self.assertEqual(self.version()["fixes"][key]["status"], "已验证")
+
+    def finish_batch(self):
+        self.t.clock.return_value += 60 * v.MINUTE
+        m = v.counters()
+        with (
+            patch.object(v, "METRICS", m),
+            patch.object(v, "scan", return_value="增量"),
+        ):
+            self.assertFalse(
+                v.batch(self.t.db, v.h.hour_end(v.h.now()), lambda *a: None, metrics=m)
+            )
+        return m
+
+    def pause_batch(self):
+        self.files = [file(str(i), str(i) * 25000) for i in range(4)]
+        self.ask.side_effect = [OK, OK, v.ContinueNextHour()]
+        self.assertEqual(self.t.step(11), v.READ)
+        self.ask.side_effect = None
+        self.t.p["base"] = {"sha": "c" * 40}
+
+    def test_cross_base_finish_once(self):
+        self.pause_batch()
+        m = self.finish_batch()
+        self.assertEqual((m["跨基线复用"], m["续检完成"]), (2, 1))
+        self.assertEqual(self.finish_batch()["续检完成"], 0)
+
+    def test_unrelated_cached_batches_not_resume(self):
+        self.pause_batch()
+        self.files[0] = file("0", "a" * 25000)
+        self.files[1] = file("1", "b" * 25000)
+        self.assertEqual(self.finish_batch()["续检完成"], 0)
+
+    def test_collision_and_legacy_plan(self):
+        name = "讨论 " + str(self.t.notes[-1]["id"])
+        self.files = [file(name)]
+        v.put(self.t.db, "分组/1/" + "a" * 40, v.dump([[[name, 0]]]))
+        self.assertEqual(self.t.step(11), v.READY)
+        self.assertEqual(self.version()["coverage"]["analyzed"], [name])
+        parts = [block for call in self.ask.call_args_list for block in call.args[1][4]]
+        self.assertEqual(len(parts), len(self.t.notes) + 1)
+        self.assertEqual(len({block[0] for block in parts}), len(parts))
+        calls = self.ask.call_count
+        self.assertEqual(self.move(), v.READY)
+        self.assertEqual(self.ask.call_count, calls)
+
+    def test_same_signature_restart_is_not_resume(self):
+        self.pause_batch()
+        self.t.p["base"] = {"sha": "b" * 40}
+        self.t.db.execute("delete from analysis_cache")
+        self.assertEqual(self.finish_batch()["续检完成"], 0)
+
+    def test_same_base_context_retry_requires_history(self):
+        self.files = [file("one.py")]
+        self.ask.side_effect = [dict(FIX, 完整=False, 上下文缺失=["调用点"]), OK]
+        with (
+            patch.object(v, "source_repo", return_value=self.t.root / "none"),
+            patch.object(
+                v.evidence, "content", side_effect=[RuntimeError("HTTP 503"), "new\n"]
+            ),
+        ):
+            self.assertEqual(self.t.step(11), v.FIX)
+            self.assertEqual(self.t.step(60), v.MANUAL)
+        self.assertIn("a" * 40 + "/summary", self.ask.call_args.args[1][3])
+
+    def test_replaced_cache_result_does_not_clear_blocker(self):
+        self.ask.return_value = FIX
+        self.t.step(11)
+        self.t.db.execute(
+            "update analysis_cache set v=? where v=?", (v.dump(OK), v.dump(FIX))
+        )
+        self.ask.return_value = OK
+        self.assertEqual(self.move(), v.MANUAL)
+        self.assertIn("a" * 40 + "/summary", self.ask.call_args.args[1][3])
+
+    def test_collision_without_manifest(self):
+        name = "讨论 " + str(self.t.notes[-1]["id"])
+        self.files = [file(name)]
+        self.t.p.pop("base")
+        self.assertEqual(self.t.step(11), v.READY)
+        names = [name for name, _, _ in self.ask.call_args.args[1][4]]
+        self.assertEqual(names.count(name), 1)
+        self.assertIn("/" + name, names)

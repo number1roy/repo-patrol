@@ -600,6 +600,23 @@ def diff_proof(p, files, coverage):
     return proof
 
 
+def review_groups(db, n, sha, files, notes, stable):
+    # Use typed identities internally, but preserve the old prompt and cache
+    # keys for unambiguous names. Absolute paths cannot be repository files.
+    items = [(("file", name), body) for name, body in files.items()]
+    metadata = {}
+    for note in notes:
+        name = "讨论 " + str(note["id"])
+        if name in files:
+            name = "/" + name
+        metadata[name] = note_key(note)[2:]
+        items.append((("discussion", name), note["body"]))
+    groups = stable_groups(db, n, sha, items) if stable else chunks(items)
+    return [
+        [(name, offset, body) for (_, name), offset, body in group] for group in groups
+    ], metadata
+
+
 def stable_groups(db, n, sha, items):
     # Keep previous packing boundaries. Rebuild only from the current inputs:
     # removed blocks cannot return, extra blocks cannot displace unrelated ones.
@@ -609,6 +626,7 @@ def stable_groups(db, n, sha, items):
     if len({name for name, _ in items}) != len(items):
         raise ValueError("文件与讨论标识重复")
     if plan:
+        legacy = {name: (kind, name) for (kind, name), _ in items}
         blocks = {
             (name, offset): (name, offset, body)
             for group in groups
@@ -621,7 +639,13 @@ def stable_groups(db, n, sha, items):
             group = []
             size = 0
             for ident in prior:
-                block = blocks.pop(tuple(ident), None)
+                if len(ident) == 2:
+                    name, offset = ident
+                    identity = legacy.get(name)
+                else:
+                    kind, name, offset = ident
+                    identity = (kind, name)
+                block = blocks.pop((identity, offset), None)
                 if block is None:
                     continue
                 if size + len(block[2]) > 36000 and group:
@@ -641,7 +665,12 @@ def stable_groups(db, n, sha, items):
     put(
         db,
         key,
-        dump([[[name, offset] for name, offset, _ in group] for group in groups]),
+        dump(
+            [
+                [[kind, name, offset] for (kind, name), offset, _ in group]
+                for group in groups
+            ]
+        ),
     )
     return groups
 
@@ -741,20 +770,36 @@ def fixes_verified(old, current, sha):
     )
 
 
+class RestoreHistory(Exception):
+    """An earlier finding cannot be carried forward by exact replay."""
+
+    def __init__(self, files, coverage):
+        super().__init__("需恢复历史问题")
+        self.collected = files, coverage
+
+
 def assess(db, n, p, report, notes, old, collected=None):
     sha = p["head"]["sha"]
     current = read(db, n)["versions"][sha]
     signature = current.get("cache_signature", current["signature"])
     parsed = review_parser.parse(report["body"])
     files, coverage = collected or files_for(n, p, db, signature)
+    original = coverage
+    coverage = coverage.copy()
     proof = diff_proof(p, files, coverage)
     coverage.pop("attributes", None)
     if proof:
         coverage["manifest"] = fingerprint([proof, coverage["missing"]])
-    items = list(files.items()) + [("讨论 " + str(c["id"]), c["body"]) for c in notes]
     results = []
-    groups = stable_groups(db, n, sha, items) if proof else list(chunks(items))
-    metadata = {"讨论 " + str(c["id"]): note_key(c)[2:] for c in notes}
+    groups, metadata = review_groups(db, n, sha, files, notes, bool(proof))
+    coverage.update(checkpoints=[], reused=[])
+    protected = current.get("held_findings") and any(
+        old.get(k) != item for k, item in current["held_findings"].items()
+    )
+    expected = current.get("held_checkpoints", [])
+    if protected and (not expected or len(expected) != len(groups)):
+        raise RestoreHistory(files, original)
+    cross_base = 0
     pending_blocks = {name: 0 for name in files}
     for group in groups:
         for name, _, _ in group:
@@ -884,6 +929,12 @@ def assess(db, n, p, report, notes, old, collected=None):
                                 "insert or ignore into analysis_cache values(?,?)",
                                 (legacy, cached[0]),
                             )
+            # A cache miss, changed result or expired context requires every
+            # blocker in the request, before any new AI call can be made.
+            identity = shared or resume_key
+            token = fingerprint([identity, cached[0]]) if cached else None
+            if protected and (not cached or expected[len(results)] != token):
+                raise RestoreHistory(files, original)
             if not cached:
                 extra = context.batch(batch, files)
                 if due:
@@ -912,8 +963,6 @@ def assess(db, n, p, report, notes, old, collected=None):
                 )
                 cached = lookup(key)
             if cached:
-                if METRICS is not None:
-                    METRICS["批次复用"] = METRICS.get("批次复用", 0) + 1
                 result = json.loads(cached[0])
             else:
                 budget(70)
@@ -964,8 +1013,8 @@ def assess(db, n, p, report, notes, old, collected=None):
                             (resume_key, dump(saved)),
                         )
             if shared and saved:
-                if METRICS is not None and cached and saved.get("base", base) != base:
-                    METRICS["跨基线复用"] = METRICS.get("跨基线复用", 0) + 1
+                if cached and saved.get("base", base) != base:
+                    cross_base += 1
                 if key or migrate or saved.get("base") != base:
                     saved["base"] = base
                     with db:
@@ -983,12 +1032,25 @@ def assess(db, n, p, report, notes, old, collected=None):
                     )
                 else:
                     coverage["context_exhausted"].update(saved["pending"])
+            token = token or fingerprint(
+                [identity, cached[0] if cached else dump(result)]
+            )
+            coverage["checkpoints"].append(token)
+            if cached:
+                coverage["reused"].append(token)
             results.append(result)
             for name, _, _ in batch:
                 if name in pending_blocks:
                     pending_blocks[name] -= 1
     finally:
-        checkpoint()
+        # Discard tentative results if replay requires restoring history.
+        if not protected or len(results) == len(groups):
+            checkpoint()
+            if METRICS is not None:
+                METRICS["批次复用"] = METRICS.get("批次复用", 0) + len(
+                    coverage["reused"]
+                )
+                METRICS["跨基线复用"] = METRICS.get("跨基线复用", 0) + cross_base
     aggregate = engine.combine(parsed, results, coverage)
     checks = verify_fixes(old, results, sha)
     return dict(
@@ -1276,12 +1338,14 @@ def _pull(db, n, audit=False, only_poll=False):
                 ) as exc:
                     collection_error = exc
                 spent = time.monotonic() - started
-            if same and retained:
-                # If the new verification is interrupted, keep the old findings
-                # available to the next revision without feeding them back here.
+            if same and retained and (v.get("settled") or v.get("held_findings")):
+                # Only a replay of every prior result may omit the previous
+                # conclusion from its own input. Keep this guard across pauses.
                 v["held_findings"] = retained
+                v.setdefault("held_checkpoints", former.get("checkpoints", []))
             if retained and not same:
                 v.pop("held_findings", None)
+                v.pop("held_checkpoints", None)
                 d["retained"] = retained
                 old = blockers(d, sha)
                 sig = signature(old)
@@ -1332,6 +1396,12 @@ def _pull(db, n, audit=False, only_poll=False):
             if (previous.get("missing") and (not due or h.now() >= h.stamp(due))) or (
                 context_due and h.now() >= h.stamp(context_due)
             ):
+                v["held_findings"] = blockers(
+                    {"versions": {sha: v}, "retained": d.get("retained", {})},
+                    None,
+                    archive=True,
+                )
+                v["held_checkpoints"] = previous.get("checkpoints", [])
                 v["settled"] = False
         if not v.get("settled"):
             if v.get("failures", 0) >= 2:
@@ -1359,10 +1429,31 @@ def _pull(db, n, audit=False, only_poll=False):
                 with analysis_window(p, v, spent):
                     if collection_error:
                         raise collection_error
-                    if collected:
-                        assessment = assess(db, n, p, report, notes, old, collected)
-                    else:
-                        assessment = assess(db, n, p, report, notes, old)
+                    try:
+                        if collected:
+                            assessment = assess(db, n, p, report, notes, old, collected)
+                        else:
+                            assessment = assess(db, n, p, report, notes, old)
+                    except RestoreHistory as refresh:
+                        # Commit the new input identity before retrying so a
+                        # timeout or restart cannot drop the required checks.
+                        d["retained"] = v.pop("held_findings")
+                        v.pop("held_checkpoints", None)
+                        old = blockers(d, sha)
+                        sig = signature(old)
+                        parts["历史问题"] = fingerprint(old)
+                        v.update(signature=sig, signature_parts=parts, started_with=0)
+                        v.pop("coverage", None)
+                        v.pop("cache_signature", None)
+                        if METRICS is not None:
+                            labels = METRICS.setdefault("重算原因", {}).get(n, [])
+                            METRICS["重算原因"][n] = list(
+                                dict.fromkeys([*labels, "历史问题"])
+                            )
+                        save(db, n, d)
+                        assessment = assess(
+                            db, n, p, report, notes, old, refresh.collected
+                        )
             except ContinueNextHour as pause:
                 v["analysis_runs"] -= 1
                 saved = json.loads(get(db, "进度/" + n) or "{}")
@@ -1432,6 +1523,7 @@ def _pull(db, n, audit=False, only_poll=False):
             v.pop("stalled", None)
             v.pop("deferred_since", None)
             v.pop("held_findings", None)
+            v.pop("held_checkpoints", None)
             v.update(assessment, signature=sig, assessed=iso())
             if (p.get("base") or {}).get("sha"):
                 with db:
@@ -1493,6 +1585,17 @@ def _pull(db, n, audit=False, only_poll=False):
     return setstate(
         WAIT, ("超时重试" if len(attempts) > 1 else "触发检视") + "，待回读"
     )
+
+
+def resumed_review(previous_sha, sha, old, current):
+    if not sha or previous_sha != sha or old.get("execution") != "待续检":
+        return False
+    previous = old.get("coverage", {}).get("checkpoints", [])
+    if previous:
+        reused = current.get("coverage", {}).get("reused", [])
+        return bool(set(previous).intersection(reused))
+    # Legacy records and deferrals before the first batch have no tokens.
+    return bool(old.get("signature") and old["signature"] == current.get("signature"))
 
 
 def workload(created, previous, latest, reasons, phase, prior_versions=0):
@@ -1725,9 +1828,7 @@ def batch(db, end, log, audit=False, metrics=None):
                 if v.get("execution") == "失败":
                     metrics["复核失败"] += 1
                 if v.get("settled") and not v.get("failure"):
-                    if old.get("execution") == "待续检" and old.get(
-                        "signature"
-                    ) == v.get("signature"):
+                    if resumed_review(prior.get("sha"), d.get("sha"), old, v):
                         metrics["续检完成"] += 1
                     if v.get("complete"):
                         metrics["复核"][0] += 1
