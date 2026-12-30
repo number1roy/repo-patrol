@@ -328,6 +328,7 @@ class Workflow(unittest.TestCase):
         def run(n, phase):
             self.assertTrue(v.EXTRA)
             self.assertEqual(phase, "追加")
+            yield from ()
 
         with patch.object(v, "remaining", return_value=539):
             v.spare_round(self.db, m, run)

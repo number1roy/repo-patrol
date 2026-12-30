@@ -43,6 +43,12 @@ def load(path):
         or c.get("legacy_read_only", True) is not True
     ):
         raise ValueError("历史 PR 仅支持只读跟踪")
+    workers = c.get("agent_workers", 3)
+    if type(workers) is not int or not 1 <= workers <= 6:
+        raise ValueError("agent_workers 必须为 1 到 6 的整数")
+    limit = c.get("large_batches", 6)
+    if type(limit) is not int or not 1 <= limit <= 30:
+        raise ValueError("large_batches 必须为 1 到 30 的整数")
     days = c.get("legacy_active_days", 14)
     if type(days) is not int or not 1 <= days <= 90:
         raise ValueError("legacy_active_days 必须为 1 到 90 的整数")

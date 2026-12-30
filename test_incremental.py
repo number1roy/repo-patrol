@@ -242,7 +242,7 @@ class Incremental(unittest.TestCase):
 
     def test_blocker_restored_before_retry(self):
         self.files = [file("one.py")]
-        self.ask.side_effect = [dict(FIX, 完整=False, 上下文缺失=["调用点"]), OK]
+        self.ask.side_effect = [dict(FIX, 完整=False, 上下文缺失=["调用点"]), OK, OK]
         with (
             patch.object(v, "source_repo", return_value=self.t.root / "none"),
             patch.object(
@@ -260,7 +260,7 @@ class Incremental(unittest.TestCase):
         self.ask.return_value = FIX
         self.t.step(11)
         self.t.db.execute("delete from analysis_cache")
-        self.ask.side_effect = [v.ContinueNextHour(), OK]
+        self.ask.side_effect = [v.ContinueNextHour(), OK, OK]
         self.assertEqual(self.move(), v.READ)
         self.assertEqual(self.t.step(60), v.MANUAL)
         self.assertIn("a" * 40 + "/summary", self.ask.call_args.args[1][3])
@@ -269,6 +269,7 @@ class Incremental(unittest.TestCase):
         key = "a" * 40 + "/summary"
         self.ask.side_effect = [
             FIX,
+            OK,
             dict(
                 OK,
                 历史整改="已验证",
@@ -333,7 +334,7 @@ class Incremental(unittest.TestCase):
 
     def test_same_base_context_retry_requires_history(self):
         self.files = [file("one.py")]
-        self.ask.side_effect = [dict(FIX, 完整=False, 上下文缺失=["调用点"]), OK]
+        self.ask.side_effect = [dict(FIX, 完整=False, 上下文缺失=["调用点"]), OK, OK]
         with (
             patch.object(v, "source_repo", return_value=self.t.root / "none"),
             patch.object(

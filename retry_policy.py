@@ -29,6 +29,10 @@ def failure(v, exc, now):
         failure=classify(exc),
         failures=v.get("failures", 0) + 1,
     )
+    if v["fault"].get("code") == "COMPARE_TRUNCATED":
+        v.pop("retry_after", None)
+        v["failure"] = "接口清单截断"
+        return "Compare 截断，等待本地 Git 对象、材料更新或人工重试"
     if v["failures"] >= 2:
         v.pop("retry_after", None)
         return "连续失败两次，等待材料更新或人工确认 · " + v["failure"]
@@ -38,6 +42,7 @@ def failure(v, exc, now):
 
 def reset(v):
     for k in (
+        "git_probe",
         "failure",
         "first_failure",
         "fault",
@@ -55,6 +60,8 @@ def reset(v):
         "assessed",
         "quality",
         "summary",
+        "blocking_version",
+        "blocking_summaries",
         "fixes",
         "remedy",
         "coverage",

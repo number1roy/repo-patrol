@@ -1,6 +1,8 @@
 """Stateful repository patrol. Only the local launch agent runs the live entry point."""
 
 import contextlib
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
 import locks
 import tempfile
 import review_engine as engine
@@ -50,7 +52,8 @@ def analysis_window(p, version, spent=0):
     before = DEADLINE
     started = time.monotonic()
     large = (
-        max(
+        version.get("coverage", {}).get("large", False)
+        or max(
             int(p.get("changed_files") or 0),
             version["report"]["count"],
             version.get("coverage", {}).get("total", 0),
@@ -227,8 +230,12 @@ def scan(db, end, full=False):
     return "全量" if full else "增量"
 
 
+_agent = threading.local()
+
+
 def remaining():
-    return float("inf") if DEADLINE is None else DEADLINE - time.monotonic()
+    limit = getattr(_agent, "deadline", DEADLINE)
+    return float("inf") if limit is None else limit - time.monotonic()
 
 
 def ai_timeout():
@@ -239,6 +246,7 @@ def ai_timeout():
 
 
 def ask(task, data, *, location="Issue"):
+    stats = getattr(_agent, "stats", METRICS)
     review = task == engine.TASK
     if review:
         data, schema, aliases = engine.prepare(data)
@@ -281,14 +289,14 @@ def ask(task, data, *, location="Issue"):
                     out["逐条整改"] = {
                         aliases[k]: item for k, item in out["逐条整改"].items()
                     }
-                if attempt and METRICS is not None:
-                    METRICS.setdefault("格式恢复", []).append(location)
+                if attempt and stats is not None:
+                    stats.setdefault("格式恢复", []).append(location)
                 return out
             except engine.Invalid as exc:
-                if METRICS is not None:
+                if stats is not None:
                     if review:
-                        METRICS["分析格式失败"] = METRICS.get("分析格式失败", 0) + 1
-                    METRICS.setdefault("格式诊断", []).append(
+                        stats["分析格式失败"] = stats.get("分析格式失败", 0) + 1
+                    stats.setdefault("格式诊断", []).append(
                         [location, attempt + 1, exc.field, exc.reason]
                     )
                 if attempt or remaining() <= 75:
@@ -301,17 +309,130 @@ def ask(task, data, *, location="Issue"):
                     + "）。禁止额外说明。\n"
                     + prompt
                 )
-                if review and METRICS is not None:
-                    METRICS["分析"][1] += 1
+                if review and stats is not None:
+                    stats["分析"][1] += 1
             except subprocess.TimeoutExpired:
                 if timeout < 240:
                     raise ContinueNextHour("单次调用剩余时间") from None
                 raise
             finally:
-                if METRICS is not None:
-                    METRICS["AI秒"] = round(
-                        METRICS.get("AI秒", 0) + time.monotonic() - started, 2
+                if stats is not None:
+                    stats["AI秒"] = round(
+                        stats.get("AI秒", 0) + time.monotonic() - started, 2
                     )
+
+
+def agent_call(request, deadline, stats):
+    # Only immutable-by-contract prompt inputs enter the worker. No connection,
+    # session state, GitCode actions, logger or global metrics are passed.
+    task, data, location = request
+    _agent.deadline, _agent.stats = deadline, stats
+    try:
+        return ask(task, data, location=location)
+    finally:
+        del _agent.deadline, _agent.stats
+
+
+def merge_agent(stats, metrics, n):
+    if metrics is None:
+        return
+    metrics["分析"][1] += stats.pop("分析")[1]
+    duration = stats.get("AI秒", 0)
+    times = metrics.setdefault("PR分析秒", {})
+    times[n] = round(times.get(n, 0) + duration, 2)
+    for key, value in stats.items():
+        if isinstance(value, list):
+            metrics.setdefault(key, []).extend(value)
+        else:
+            metrics[key] = round(metrics.get(key, 0) + value, 2)
+
+
+def serial(steps):
+    answer = error = None
+    while True:
+        try:
+            request = steps.throw(error) if error is not None else steps.send(answer)
+        except StopIteration as done:
+            return done.value
+        error = None
+        try:
+            task, data, location = request
+            answer = ask(task, data, location=location)
+        except Exception as exc:
+            error = exc
+
+
+def schedule(jobs, metrics, workers):
+    """Main-thread continuations suspend only at a single Agent request."""
+    global DEADLINE, LARGE_REMAINING
+    outer, allowance = DEADLINE, LARGE_REMAINING
+    pending = {}
+    active = set()
+    jobs = iter(jobs)
+    exhausted = False
+
+    def advance(n, steps, limit, quota, answer=None, error=None):
+        global DEADLINE, LARGE_REMAINING
+        DEADLINE, LARGE_REMAINING = limit, quota
+        try:
+            try:
+                request = (
+                    steps.throw(error) if error is not None else steps.send(answer)
+                )
+            except StopIteration:
+                active.remove(n)
+                return
+            metrics.setdefault("PR调用", {})[n] = (
+                metrics.get("PR调用", {}).get(n, 0) + 1
+            )
+            stats = {"分析": [0, 0]}
+            future = pool.submit(agent_call, request, DEADLINE, stats)
+            pending[future] = (n, steps, DEADLINE, LARGE_REMAINING, stats)
+            metrics["并发峰值"] = max(metrics.get("并发峰值", 0), len(pending))
+        finally:
+            DEADLINE, LARGE_REMAINING = outer, allowance
+
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="patrol-ai"
+    ) as pool:
+        try:
+            while pending or not exhausted:
+                while (
+                    not exhausted
+                    and len(pending) < workers
+                    and not any(f.done() for f in pending)
+                ):
+                    item = next(jobs, None)
+                    if item is None:
+                        exhausted = True
+                        break
+                    n, steps = item
+                    if n in active:
+                        raise RuntimeError("同一 PR 重复调度")
+                    active.add(n)
+                    advance(n, steps, outer, allowance)
+                if not pending:
+                    continue
+                ready, _ = wait_futures(pending, return_when=FIRST_COMPLETED)
+                for f in ready:
+                    n, steps, limit, quota, stats = pending.pop(f)
+                    merge_agent(stats, metrics, n)
+                    advance(
+                        n,
+                        steps,
+                        limit,
+                        quota,
+                        None if f.exception() else f.result(),
+                        f.exception(),
+                    )
+        finally:
+            for f, (_, steps, limit, quota, _) in pending.items():
+                f.cancel()
+                DEADLINE, LARGE_REMAINING = limit, quota
+                try:
+                    steps.close()
+                finally:
+                    DEADLINE, LARGE_REMAINING = outer, allowance
 
 
 def issue(db, n):
@@ -532,7 +653,9 @@ def source_repo():
 
 
 def files_for(n, p=None, db=None, signature=""):
-    files, coverage = evidence.collect(n, p, budget, db, signature, source_repo())
+    files, coverage = evidence.collect(
+        n, p, budget, db, signature, source_repo(), BASE / "proof.git"
+    )
     return files if p is None else (files, coverage)
 
 
@@ -701,7 +824,10 @@ def blockers(d, sha, *, archive=False):
                     "text": "\n".join(x["report"]["risk"]),
                 }
             )
-        if (
+        summaries = x.get("blocking_summaries") or []
+        if x.get("blocking_version") == 2:
+            notes.extend({"id": "summary", "text": text} for text in summaries)
+        elif (
             x.get("quality") == "修改"
             and (archive or not notes or x.get("safety_version") == "2.4")
         ) or (
@@ -709,7 +835,19 @@ def blockers(d, sha, *, archive=False):
             and x.get("quality") != "通过"
             and re.search(review_parser.PRIORITY, x.get("summary", ""))
         ):
-            notes.append({"id": "summary", "text": x.get("summary", "")})
+            # Older archives may only contain the "修改" subset.
+            summary = x.get("summary", "")
+            if summaries and re.search(review_parser.PRIORITY, summary):
+                summaries = [
+                    *summaries,
+                    *(
+                        part
+                        for part in summary.split(" / ")
+                        if re.search(review_parser.PRIORITY, part)
+                    ),
+                ]
+            for text in summaries or [summary]:
+                notes.append({"id": "summary", "text": text})
         for note in notes:
             text = note["text"]
             if (
@@ -723,10 +861,23 @@ def blockers(d, sha, *, archive=False):
             if key in items and items[key] != item:
                 key += "/" + fingerprint(item)
             items[key] = item
-    return items
+    # Only collapse equivalent text from the same revision and source.
+    # Keep the first durable ID. Never merge by priority or fuzzy similarity.
+    unique = {}
+    seen = set()
+    for key, item in items.items():
+        identity = (
+            item.get("origin") or key.split("/")[0],
+            str(item.get("comment", key)),
+            engine.canonical(item["text"].replace("\r\n", "\n")),
+        )
+        if identity not in seen:
+            seen.add(identity)
+            unique[key] = item
+    return unique
 
 
-def verify_fixes(old, results, sha):
+def verify_fixes(old, results, sha, *, per_item=False):
     checks = {}
     for key, item in old.items():
         entries = [r.get("逐条整改", {}).get(key, {}) for r in results]
@@ -737,16 +888,16 @@ def verify_fixes(old, results, sha):
             and isinstance(x.get("证据"), str)
             and x["证据"].strip()
         ]
-        unresolved = any(r.get("历史整改") == "未解决" for r in results) or any(
-            x.get("状态") == "未解决" for x in entries
-        )
+        unresolved = (
+            not per_item and any(r.get("历史整改") == "未解决" for r in results)
+        ) or any(x.get("状态") == "未解决" for x in entries)
         state = (
             "未解决"
             if unresolved
             else "已验证"
             if proof
             and all(not x or x.get("状态") == "已验证" for x in entries)
-            and all(r.get("历史整改") == "已验证" for r in results)
+            and (per_item or all(r.get("历史整改") == "已验证" for r in results))
             else "待核实"
         )
         checks[key] = {**item, "target": sha, "status": state, "proof": proof}
@@ -778,6 +929,155 @@ class RestoreHistory(Exception):
         self.collected = files, coverage
 
 
+def run_assessment(*args):
+    result = assess(*args)
+    if isinstance(result, dict):
+        return result
+    return (yield from result)
+
+
+def reserve_call(n, large):
+    budget(70)
+    if METRICS is not None:
+        if large:
+            used = METRICS.setdefault("大单批次", {})
+            if used.get(n, 0) >= OPTIONS.get("large_batches", 6):
+                raise ContinueNextHour("大单单轮批次配额")
+            used[n] = used.get(n, 0) + 1
+        METRICS["分析"][1] += 1
+
+
+def history_checks(group, result, sha):
+    """Separate explicit item evidence from a batch veto caused by a peer."""
+    checks = verify_fixes(group, [result], sha, per_item=True)
+    states = {x["status"] for x in checks.values()}
+    # Unattributed conflicts or missing evidence must never grant approval.
+    if (
+        not result.get("完整")
+        or result.get("上下文缺失")
+        or result.get("必要证据")
+        or result.get("待补证据")
+        or result.get("历史整改")
+        != max(states, key=["已验证", "待核实", "未解决"].index)
+        or (result.get("质量") != "通过" and states == {"已验证"})
+    ):
+        for item in checks.values():
+            if item["status"] == "已验证":
+                item["status"] = "待核实"
+        # A group-level veto is not an independent fact about any one item.
+        return checks, False
+    return checks, True
+
+
+def verify_history(db, n, p, report, old, files, coverage):
+    """Cache evidence by finding, independently from the code-review batches."""
+    sha = p["head"]["sha"]
+    checks = {}
+    keys = {}
+    # Restrict evidence to named files if possible. Unlocated findings require
+    # full evidence. Never infer a fix from an abbreviated or missing patch.
+    groups = {}
+    for ref, item in old.items():
+        names = tuple(
+            sorted(
+                name
+                for name in files
+                if name in item["text"]
+                and re.search(
+                    r"(?<![\w./-])" + re.escape(name) + r"(?![\w./-])", item["text"]
+                )
+            )
+        )
+        groups.setdefault(names, []).append(ref)
+    for names, refs in groups.items():
+        paths = names or tuple(sorted(files))
+        total = sum(len(files[name]) for name in paths)
+        # Avoid unbounded prompts for unresolved mappings; retain the blocker.
+        if not paths or total > 64000 or coverage["missing"]:
+            checks.update(verify_fixes({k: old[k] for k in refs}, [], sha))
+            coverage["history_unmapped"] = coverage.get("history_unmapped", 0) + len(
+                refs
+            )
+            continue
+        evidence_data = [(name, 0, files[name]) for name in paths]
+        scope = fingerprint(
+            [
+                "remedy-2",
+                n,
+                sha,
+                p["title"],
+                report["body"],
+                engine.TASK,
+                engine.REVIEW,
+                evidence_data,
+                coverage.get("manifest") or (p.get("base") or {}).get("sha"),
+                coverage["checkpoints"],
+            ]
+        )
+        pending = {}
+        for ref in refs:
+            key = "整改/" + fingerprint([scope, ref, old[ref]])
+            keys[ref] = key
+            hit = db.execute(
+                "select v from analysis_cache where k=?", (key,)
+            ).fetchone()
+            if hit:
+                checks[ref] = json.loads(hit[0])
+                if METRICS is not None:
+                    METRICS["整改复用"] = METRICS.get("整改复用", 0) + 1
+            else:
+                pending[ref] = old[ref]
+        while pending:
+            group = {}
+            size = 0
+            for ref, item in pending.items():
+                cost = len(dump(item))
+                if group and (size + cost > 20000 or len(group) >= 20):
+                    break
+                size += cost
+                group[ref] = item
+            for ref in group:
+                pending.pop(ref)
+            if size > 32000:
+                checks.update(verify_fixes(group, [], sha))
+                coverage["history_unmapped"] = coverage.get(
+                    "history_unmapped", 0
+                ) + len(group)
+                continue
+            data = [
+                sha,
+                p["title"],
+                report["body"],
+                group,
+                evidence_data,
+                {
+                    "本次任务": "仅核对所列历史问题。只接受本次补丁中可验证的逐项修复证据，材料不足须返回待核实。"
+                },
+            ]
+            reserve_call(n, coverage["large"])
+            if METRICS is not None:
+                METRICS["整改分析"] = METRICS.get("整改分析", 0) + 1
+            try:
+                result = yield (engine.TASK, data, f"PR {n} 整改核实")
+            except ContinueNextHour:
+                if METRICS is not None:
+                    METRICS["分析"][1] -= 1
+                    METRICS["预算中断"] = METRICS.get("预算中断", 0) + 1
+                raise
+            if METRICS is not None:
+                METRICS["分析"][0] += 1
+            verified, cacheable = history_checks(group, result, sha)
+            checks.update(verified)
+            if not cacheable:
+                continue
+            with db:
+                db.executemany(
+                    "insert or replace into analysis_cache values(?,?)",
+                    [(keys[k], dump(x)) for k, x in verified.items()],
+                )
+    return checks
+
+
 def assess(db, n, p, report, notes, old, collected=None):
     sha = p["head"]["sha"]
     current = read(db, n)["versions"][sha]
@@ -793,6 +1093,23 @@ def assess(db, n, p, report, notes, old, collected=None):
     results = []
     groups, metadata = review_groups(db, n, sha, files, notes, bool(proof))
     coverage.update(checkpoints=[], reused=[])
+    separate = bool(proof)
+    large = (
+        coverage["total"] > 500
+        or parsed["count"] > 500
+        or len(groups) >= 40
+        or sum(len(x) for x in files.values()) > 1200000
+        or int(p.get("additions") or 0) + int(p.get("deletions") or 0) > 50000
+    )
+    coverage["large"] = large
+    if METRICS is not None:
+        METRICS.setdefault("规模计划", {})[n] = dict(
+            files=coverage["total"],
+            batches=len(groups),
+            large=large,
+            limit=OPTIONS.get("large_batches", 6) if large else None,
+        )
+
     protected = current.get("held_findings") and any(
         old.get(k) != item for k, item in current["held_findings"].items()
     )
@@ -836,7 +1153,7 @@ def assess(db, n, p, report, notes, old, collected=None):
 
     try:
         for batch in groups:
-            data = [sha, p["title"], report["body"], old, batch]
+            data = [sha, p["title"], report["body"], {} if separate else old, batch]
             base = (p.get("base") or {}).get("sha")
             batch_meta = [metadata[name] for name, _, _ in batch if name in metadata]
 
@@ -867,22 +1184,35 @@ def assess(db, n, p, report, notes, old, collected=None):
             # Never carry a gate, decision or a partial diff via this link.
             shared = None
             if proof:
-                shared = "输入/" + fingerprint(
-                    [
-                        "inputs-1",
-                        n,
-                        sha,
-                        engine.TASK,
-                        engine.REVIEW,
-                        batch_meta,
-                        data,
-                        [[name, proof.get(name)] for name, _, _ in batch],
-                        report["id"],
-                        note_key(report)[2:],
-                    ]
-                )
+
+                def batch_key(payload):
+                    return "输入/" + fingerprint(
+                        [
+                            "inputs-1",
+                            n,
+                            sha,
+                            engine.TASK,
+                            engine.REVIEW,
+                            batch_meta,
+                            payload,
+                            [[name, proof.get(name)] for name, _, _ in batch],
+                            report["id"],
+                            note_key(report)[2:],
+                        ]
+                    )
+
+                shared = batch_key(data)
             # Prefer the latest context retry state across all eligible bases.
             link = lookup(shared) if shared else lookup(resume_key)
+            legacy_mixed = False
+            if not link and shared and old:
+                # Do not discard pre-upgrade progress. Only the original
+                # history can read this mixed key; never alias it as pure code.
+                mixed = batch_key([sha, p["title"], report["body"], old, batch])
+                link = lookup(mixed)
+                if link:
+                    legacy_mixed = True
+                    shared = mixed
             migrate = (
                 shared
                 and not link
@@ -894,8 +1224,33 @@ def assess(db, n, p, report, notes, old, collected=None):
             saved = json.loads(link[0]) if link else {}
             retries = saved.get("retries", 0)
             due = saved.get("retry_at")
+            extra = None
             if due and h.now() >= h.stamp(due):
                 retries += 1
+                extra = context.batch(batch, files)
+                targets = set(saved.get("pending", {}))
+                gained = targets.intersection(extra)
+                coverage["context_attempts"] += len(targets)
+                coverage["context_success"] += len(gained)
+                if not gained:
+                    cached = lookup(saved["key"])
+                    if cached:
+                        # Do not relaunch the model or discard the last result
+                        # when another source read produced no new evidence.
+                        saved["retries"] = retries
+                        saved.pop("retry_at", None)
+                        if retries < 2 and targets.intersection(context.pending):
+                            saved["retry_at"] = (h.now() + 60 * MINUTE).isoformat()
+                        with db:
+                            db.execute(
+                                "insert or replace into analysis_cache values(?,?)",
+                                (shared or resume_key, dump(saved)),
+                            )
+                        coverage["context_files"] = sorted(
+                            set(coverage["context_files"]) | set(saved["files"])
+                        )
+                        if METRICS is not None:
+                            METRICS["无新增补读"] = METRICS.get("无新增补读", 0) + 1
             elif saved:
                 cached = lookup(saved["key"])
                 if cached:
@@ -936,13 +1291,11 @@ def assess(db, n, p, report, notes, old, collected=None):
             if protected and (not cached or expected[len(results)] != token):
                 raise RestoreHistory(files, original)
             if not cached:
-                extra = context.batch(batch, files)
-                if due:
-                    previous_files = set(saved.get("pending", {}))
-                    coverage["context_attempts"] += len(previous_files)
-                    coverage["context_success"] += len(
-                        previous_files.intersection(extra)
-                    )
+                if legacy_mixed:
+                    shared = batch_key(data)
+                    identity = shared
+                if extra is None:
+                    extra = context.batch(batch, files)
                 coverage["context_files"] = sorted(
                     set(coverage["context_files"]) | extra.keys()
                 )
@@ -965,14 +1318,12 @@ def assess(db, n, p, report, notes, old, collected=None):
             if cached:
                 result = json.loads(cached[0])
             else:
-                budget(70)
-                if METRICS is not None:
-                    METRICS["分析"][1] += 1
+                reserve_call(n, large)
                 try:
-                    result = ask(
+                    result = yield (
                         engine.TASK,
                         data,
-                        location=f"PR {n} 批次 {len(results) + 1}/{len(groups)}",
+                        f"PR {n} 批次 {len(results) + 1}/{len(groups)}",
                     )
                 except ContinueNextHour:
                     if METRICS is not None:
@@ -1052,8 +1403,22 @@ def assess(db, n, p, report, notes, old, collected=None):
                 )
                 METRICS["跨基线复用"] = METRICS.get("跨基线复用", 0) + cross_base
     aggregate = engine.combine(parsed, results, coverage)
-    checks = verify_fixes(old, results, sha)
+    if separate and old:
+        checks = yield from verify_history(db, n, p, report, old, files, coverage)
+    else:
+        checks = verify_fixes(old, results, sha)
     return dict(
+        blocking_version=2,
+        blocking_summaries=list(
+            dict.fromkeys(
+                r["依据"].strip()
+                for r in results
+                if r["质量"] == "修改"
+                or (
+                    r["质量"] == "人工" and re.search(review_parser.PRIORITY, r["依据"])
+                )
+            )
+        ),
         fixes=checks,
         coverage=coverage,
         report=parsed,
@@ -1179,6 +1544,10 @@ def choose_trigger(v, d, history, sha, base=None):
 
 
 def pull(db, n, audit=False, only_poll=False):
+    return serial(pull_steps(db, n, audit, only_poll))
+
+
+def pull_steps(db, n, audit=False, only_poll=False):
     if str(n) in excluded_pulls(db):
         return SKIP + " · 用户指定跳过"
     d = read(db, n)
@@ -1187,7 +1556,7 @@ def pull(db, n, audit=False, only_poll=False):
         d.update(status=CHECKING, done=False, reason="正在重新确认提交和门禁")
         save(db, n, d)
     try:
-        return _pull(db, n, audit, only_poll)
+        return (yield from _pull(db, n, audit, only_poll))
     except Exception as exc:
         decision(
             db, n, read(db, n), MANUAL, "复核中断，需重新核实 · " + type(exc).__name__
@@ -1404,7 +1773,35 @@ def _pull(db, n, audit=False, only_poll=False):
                 v["held_checkpoints"] = previous.get("checkpoints", [])
                 v["settled"] = False
         if not v.get("settled"):
-            if v.get("failures", 0) >= 2:
+            # Migrate an older exhausted pagination error once. A capability
+            # limit never consumes repeated hourly retries on unchanged input.
+            git_retry = False
+            fault = v.get("fault", {}).get("code")
+            if (
+                fault in ("COMPARE_TRUNCATED", "COUNT_UNVERIFIED", "PAGE_REPEATED")
+                and v.get("execution") == "失败"
+            ):
+                base = (p.get("base") or {}).get("sha")
+                probe = fingerprint(["git-proof-2", sig])
+                detail = v["fault"]
+                # Legacy failures have no merge metadata. Refresh those once
+                # when commits arrive, then require a readable local diff.
+                if v.get("git_probe") != probe and any(
+                    isinstance(
+                        evidence.git_manifest(repo, base, sha, detail["merge"]), dict
+                    )
+                    if "merge" in detail
+                    else evidence.has_commits(repo, base, sha)
+                    for repo in (BASE / "proof.git", source_repo())
+                ):
+                    git_retry = True
+                    v.update(git_probe=probe)
+                    v.pop("retry_after", None)
+                elif fault == "COMPARE_TRUNCATED":
+                    return setstate(
+                        MANUAL, "Compare 截断，等待本地 Git 对象、材料更新或人工重试"
+                    )
+            if not git_retry and v.get("failures", 0) >= 2:
                 return setstate(
                     MANUAL, "两次执行失败，等待材料更新或人工确认 · " + v["failure"]
                 )
@@ -1431,9 +1828,13 @@ def _pull(db, n, audit=False, only_poll=False):
                         raise collection_error
                     try:
                         if collected:
-                            assessment = assess(db, n, p, report, notes, old, collected)
+                            assessment = yield from run_assessment(
+                                db, n, p, report, notes, old, collected
+                            )
                         else:
-                            assessment = assess(db, n, p, report, notes, old)
+                            assessment = yield from run_assessment(
+                                db, n, p, report, notes, old
+                            )
                     except RestoreHistory as refresh:
                         # Commit the new input identity before retrying so a
                         # timeout or restart cannot drop the required checks.
@@ -1451,7 +1852,7 @@ def _pull(db, n, audit=False, only_poll=False):
                                 dict.fromkeys([*labels, "历史问题"])
                             )
                         save(db, n, d)
-                        assessment = assess(
+                        assessment = yield from run_assessment(
                             db, n, p, report, notes, old, refresh.collected
                         )
             except ContinueNextHour as pause:
@@ -1470,6 +1871,14 @@ def _pull(db, n, audit=False, only_poll=False):
                 v["defer_reason"] = str(pause) or (
                     "本轮预算" if remaining() < 340 else "单项时间配额"
                 )
+                if git_retry and saved.get("sig") != sig:
+                    v.pop("git_probe", None)
+                    v["execution"] = "失败"
+                    return setstate(MANUAL, "本轮时间不足，文件核验仍待重试")
+                if git_retry:
+                    v.pop("failures", None)
+                    v.pop("fault", None)
+                    v.pop("failure", None)
                 v["execution"] = "待续检"
                 return setstate(
                     READ, v["defer_reason"] + "不足，下轮从已保存的批次续检"
@@ -1486,6 +1895,10 @@ def _pull(db, n, audit=False, only_poll=False):
                 if isinstance(exc, engine.Invalid):
                     v["last_format_issue"] = exc.field + " " + exc.reason
                 v["execution"] = "失败"
+                if getattr(exc, "detail", {}).get("code") == "COMPARE_TRUNCATED":
+                    # Even if objects vanished between preflight and collection,
+                    # the next successful local diff can resume the review.
+                    v.pop("git_probe", None)
                 return setstate(MANUAL, retry_policy.failure(v, exc, h.now()))
             latest = h.detail(path, n)
             if (
@@ -1629,7 +2042,7 @@ def queue_priority(ver):
     )
 
 
-def spare_round(db, metrics, record):
+def spare_round(db, metrics, record, workers=1):
     global EXTRA
     queue = []
     for n in metrics["延后原因"]:
@@ -1638,27 +2051,45 @@ def spare_round(db, metrics, record):
         if (
             d.get("status") == READ
             and rev.get("execution") == "待续检"
+            and not rev.get("coverage", {}).get("large")
             and rev.get("coverage", {}).get("finished")
         ):
             queue.append((rev.get("last_extra", ""), n))
-    for _, n in sorted(queue)[:3]:
-        if remaining() < 540:
-            break
-        d = read(db, n)
-        d["versions"][d["sha"]]["last_extra"] = iso()
-        save(db, n, d)
-        metrics["追加续检"].append(n)
-        EXTRA = True
-        try:
-            record(n, "追加")
-        finally:
-            EXTRA = False
+
+    def admissions():
+        # schedule pulls the next item only when an Agent slot is available.
+        for _, n in sorted(queue)[:3]:
+            if remaining() < 540:
+                break
+            d = read(db, n)
+            d["versions"][d["sha"]]["last_extra"] = iso()
+            save(db, n, d)
+            metrics["追加续检"].append(n)
+            yield n, record(n, "追加")
+
+    EXTRA = True
+    try:
+        schedule(admissions(), metrics, workers)
+    finally:
+        EXTRA = False
 
 
 def batch(db, end, log, audit=False, metrics=None):
     if metrics is None:
         metrics = counters()
-    metrics.update({"分析": [0, 0], "条目": {}, "补读": [], "恢复": [], "技术异常": []})
+    metrics.update(
+        {
+            "分析": [0, 0],
+            "条目": {},
+            "补读": [],
+            "恢复": [],
+            "技术异常": [],
+            "规模计划": {},
+            "大单批次": {},
+            "并发峰值": 0,
+            "PR分析秒": {},
+        }
+    )
     metrics.update(
         {
             "口径": "2.7",
@@ -1761,7 +2192,7 @@ def batch(db, end, log, audit=False, metrics=None):
         previous_reason = metrics["重算原因"].get(n)
         started = time.monotonic()
         try:
-            result = pull(db, n, audit, phase in ("回读", "追加"))
+            result = yield from pull_steps(db, n, audit, phase in ("回读", "追加"))
         finally:
             elapsed = round(time.monotonic() - started, 2)
             label = phase + " " + n
@@ -1920,48 +2351,80 @@ def batch(db, end, log, audit=False, metrics=None):
     def queue_key(item):
         data = json.loads(item[3])
         ver = data.get("versions", {}).get(data.get("sha"), {})
-        return queue_priority(ver)
+        profile = ver.get("coverage", {})
+        large = (
+            profile.get("large")
+            or profile.get("total", 0) > 500
+            or profile.get("batches", 0) >= 40
+            or ver.get("report", {}).get("count", 0) > 500
+            or ver.get("fault", {}).get("code")
+            in ("COMPARE_TRUNCATED", "COUNT_UNVERIFIED")
+        )
+        return (bool(large), queue_priority(ver))
 
-    work.sort(key=queue_key)
-    for k, n, c, raw in work:
-        if DEADLINE is not None and remaining() <= 60:
-            log("本轮时间不足，尚未检查的条目下轮继续")
-            errors.append("超时")
-            break
-        if k != "pulls":
-            continue
-        prior = json.loads(raw)
-        if (
-            mode == "增量"
-            and n not in touched
-            and prior.get("status") == SKIP
-            and prior.get("reason", "").startswith("closed,")
-        ):
-            continue
+    workers = OPTIONS.get("agent_workers", 3)
+    metrics["并发上限"] = workers
+
+    def check(n):
         with guard("PR " + n):
-            record(n, "检查")
+            yield from record(n, "检查")
             d = read(db, n)
-            a = d.get("versions", {}).get(d.get("sha"), {}).get("attempts", [])
-            if a and d.get("status") == WAIT:
-                due = h.stamp(a[-1]["at"]) + 10 * MINUTE
+            attempts = d.get("versions", {}).get(d.get("sha"), {}).get("attempts", [])
+            if attempts and d.get("status") == WAIT:
+                due = h.stamp(attempts[-1]["at"]) + 10 * MINUTE
                 if due > h.now() - 10 * MINUTE:
                     wait.append((due, n))
+
+    def checks():
+        for k, n, c, raw in sorted(work, key=queue_key):
+            if k != "pulls":
+                continue
+            if remaining() <= 60:
+                log("本轮时间不足，尚未检查的条目下轮继续")
+                errors.append("超时")
+                break
+            prior = json.loads(raw)
+            if (
+                mode == "增量"
+                and n not in touched
+                and prior.get("status") == SKIP
+                and prior.get("reason", "").startswith("closed,")
+            ):
+                continue
+            yield n, check(n)
+
+    def poll(n):
+        with guard("回读 " + n):
+            yield from record(n, "回读")
+
+    schedule(checks(), metrics, workers)
     if not audit and "--read-only" not in sys.argv:
         update_board()
-        for due, n in sorted(wait):
-            with guard("回读 " + n):
-                delay = max(0, (due - h.now()).total_seconds() + 1)
-                budget(delay + 60)
-                metrics["等待秒"] += round(delay, 1)
+        # Never block the main loop on a future poll while agents are active.
+        while wait:
+            wait.sort(reverse=True)
+            delay = max(0, (wait[-1][0] - h.now()).total_seconds() + 1)
+            if remaining() <= delay + 60:
+                break
+            if delay:
+                metrics["等待秒"] += delay
                 time.sleep(delay)
-                record(n, "回读")
+            ready = [wait.pop()[1]]
+            while wait and wait[-1][0] <= h.now():
+                ready.append(wait.pop()[1])
+            schedule(((n, poll(n)) for n in ready), metrics, workers)
     if not audit and mode:
         if OPTIONS.get("include_active_legacy_pr", False):
             with guard("历史只读跟踪"):
                 track_legacy(db, excluded)
         if DEADLINE is not None:
+
+            def extra_review(n, phase):
+                with guard("追加 " + n):
+                    yield from record(n, phase)
+
             with guard("追加续检"):
-                spare_round(db, metrics, record)
+                spare_round(db, metrics, extra_review, workers)
     log(
         "本轮状态变化",
         [

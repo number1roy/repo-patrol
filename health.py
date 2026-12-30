@@ -131,7 +131,7 @@ def activity(samples):
     if latest:
         detail = (
             f"<p>复核执行完成 {ratio('执行完成')}　代码覆盖完整 {ratio('代码覆盖')}　证据充分 {ratio('证据充分')}　建议合入 {count('合入建议')} 次</p>"
-            f"<p>预算中断 {count('预算中断')} 次　未完成首批 {count('未启动批次')} 次　AI 调用 {count('AI秒'):.0f} 秒　等待回读 {count('等待秒'):.0f} 秒　格式错误 {sum(len(m.get('格式诊断', [])) for m in latest)} 次　即时恢复 {sum(len(m.get('格式恢复', [])) for m in latest)} 次</p>"
+            f"<p>预算中断 {count('预算中断')} 次　未完成首批 {count('未启动批次')} 次　AI 累计调用 {count('AI秒'):.0f} 秒　等待回读 {count('等待秒'):.0f} 秒　格式错误 {sum(len(m.get('格式诊断', [])) for m in latest)} 次　即时恢复 {sum(len(m.get('格式恢复', [])) for m in latest)} 次</p>"
         )
         traced = [m for m in latest if m.get("口径") == "2.7"]
         if traced:
@@ -144,6 +144,12 @@ def activity(samples):
                 return f"{stats[key]}/{den}" if den else "暂无"
 
             detail += f"""<p>证据归因（V2.7 起，按完成次数）　原始报告缺口 {fraction("报告缺口", total)}　本机新增缺口 {fraction("本机新增缺口", total)}　必要证据无缺口 {fraction("必要证据无缺口", total)}　报告放行但本机未通过 {fraction("报告放行但本机未通过", total)}　新增阻塞项 {stats["新增阻塞项"]} 项　上下文重试读取成功 {fraction("补读成功", stats["补读尝试"])}　追加续检 {sum(len(m.get("追加续检", [])) for m in traced)} 次</p>"""
+        if any("并发上限" in m for m in latest):
+            detail += (
+                f"<p>Agent 并发峰值 {max(m.get('并发峰值', 0) for m in latest)}　"
+                f"整改分析 {count('整改分析')} 次　整改复用 {count('整改复用')} 项　"
+                f"补读无新增 {count('无新增补读')} 次。并行任务的累计用时可能超过巡检实际时长。</p>"
+            )
         seconds = Counter()
         for sample in latest:
             seconds.update(sample.get("分项秒", {}))

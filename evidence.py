@@ -118,7 +118,104 @@ class PageError(ValueError):
         self.detail = dict(stage="文件采集", code=code, page=page, cached=cached)
 
 
-def confirm_paths(p, names, budget):
+def git_read(repo, *args):
+    # The local repository is a source of objects only. No checkout, implicit
+    # downloads, replacement objects, external diff drivers or working tree.
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        timeout=15,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={
+            **os.environ,
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        },
+    ).stdout
+
+
+def has_commits(repo, *ids):
+    if (
+        not repo
+        or not Path(repo).is_dir()
+        or not all(isinstance(x, str) and re.fullmatch("[0-9a-f]{40}", x) for x in ids)
+    ):
+        return False
+    try:
+        return all(
+            git_read(repo, "cat-file", "-t", x).strip() == b"commit" for x in set(ids)
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def git_manifest(repo, base, head, merge):
+    """Return the local diff, None if unavailable or False on contradictory evidence."""
+    if not has_commits(repo, base, head):
+        return None
+    try:
+        shallow = (
+            git_read(repo, "rev-parse", "--is-shallow-repository").strip() == b"true"
+        )
+        if shallow:
+            # For a shallow object cache the pinned compare must attest the
+            # merge base. Never assume the target tip is the fork point.
+            if not has_commits(repo, merge):
+                return None
+        else:
+            ancestors = (
+                git_read(repo, "merge-base", "--all", base, head).decode().splitlines()
+            )
+            if len(ancestors) != 1 or (merge and merge != ancestors[0]):
+                return False
+            merge = ancestors[0]
+        raw = (
+            git_read(
+                repo,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-status",
+                "-z",
+                merge,
+                head,
+                "--",
+            )
+            .decode("utf-8")
+            .split("\0")
+        )
+        if raw.pop() or len(raw) % 2:
+            return False
+        files = dict(zip(raw[1::2], raw[::2]))
+        if len(files) * 2 != len(raw):
+            return False
+        return files
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+
+
+def git_paths(repo, base, head, merge, paths):
+    files = git_manifest(repo, base, head, merge)
+    if not isinstance(files, dict):
+        return files
+    expanded = set(paths)
+    for name, old in paths.items():
+        if old and old != name:
+            if (
+                not valid_path(old)
+                or old in expanded
+                or files.get(old) != "D"
+                or files.get(name) != "A"
+            ):
+                return False
+            expanded.add(old)
+    return expanded == set(files)
+
+
+def confirm_paths(p, names, budget, repos=(), paths=None, probe=None):
     base = ((p or {}).get("base") or {}).get("sha")
     head = ((p or {}).get("head") or {}).get("sha")
     if not all(
@@ -127,9 +224,26 @@ def confirm_paths(p, names, budget):
         return False
     budget(155)
     data = h.api(f"{h.ROOT}/compare/{base}...{head}")
-    if not isinstance(data, dict) or data.get("truncated") is not False:
+    if (
+        not isinstance(data, dict)
+        or (data.get("base_commit") or {}).get("sha", base) != base
+    ):
         return False
-    if (data.get("base_commit") or {}).get("sha", base) != base:
+    if data.get("truncated") is True:
+        merge = (data.get("merge_base_commit") or {}).get("sha")
+        if probe is not None:
+            probe["merge"] = (
+                merge
+                if isinstance(merge, str) and re.fullmatch("[0-9a-f]{40}", merge)
+                else None
+            )
+        if paths and set(paths) == names:
+            for repo in repos:
+                proven = git_paths(repo, base, head, merge, paths)
+                if proven is not None:
+                    return proven
+        return None
+    if data.get("truncated") is not False:
         return False
     files = data.get("files")
     return (
@@ -140,7 +254,8 @@ def confirm_paths(p, names, budget):
     )
 
 
-def file_pages(n, p, budget, db, signature, persist):
+def file_pages(n, p, budget, db, signature, persist, repos=()):
+    paths = {}
     expected = (p or {}).get("changed_files")
     if expected is not None:
         expected = int(expected)
@@ -158,14 +273,27 @@ def file_pages(n, p, budget, db, signature, persist):
         )
         used_cache |= bool(prior)
 
-        def fail(code, message):
+        def fail(code, message, **detail):
             if persist:
                 with db:
                     db.execute(
                         "delete from pending_pages where num=? and sig=?",
                         (n, signature),
                     )
-            raise PageError(code, message, page, used_cache)
+            error = PageError(code, message, page, used_cache)
+            error.detail.update(detail)
+            raise error
+
+        def verified():
+            probe = {}
+            proof = confirm_paths(p, seen, budget, repos, paths, probe)
+            if proof is None:
+                fail(
+                    "COMPARE_TRUNCATED",
+                    "文件分页重复或超长，Compare 截断，等待本地 Git 对象",
+                    **probe,
+                )
+            return proof
 
         if prior:
             try:
@@ -184,10 +312,14 @@ def file_pages(n, p, budget, db, signature, persist):
             fail("PAGE_DUPLICATE", "单页文件重复")
         if names & seen:
             if rows == previous:
-                if expected is None and confirm_paths(p, seen, budget):
+                if expected is None and verified():
                     return
                 fail("PAGE_REPEATED", "文件分页重复")
             fail("PAGE_OVERLAP", "文件分页部分重复")
+        for entry in rows:
+            patch = entry.get("patch")
+            old = patch.get("old_path") if isinstance(patch, dict) else None
+            paths[entry["filename"]] = entry.get("previous_filename") or old
         seen.update(names)
         if not seen:
             fail("FILES_EMPTY", "无可读文件")
@@ -197,7 +329,7 @@ def file_pages(n, p, budget, db, signature, persist):
             fail("COUNT_MISMATCH", "文件数不符")
         done = len(rows) < 100 or len(seen) == expected
         if len(rows) > 100 and expected is None:
-            if not confirm_paths(p, seen, budget):
+            if not verified():
                 fail("COUNT_UNVERIFIED", "超长分页未能独立核对")
             done = True
         if persist:
@@ -219,7 +351,7 @@ def file_pages(n, p, budget, db, signature, persist):
     fail("PAGE_LIMIT", "文件分页超限")
 
 
-def collect(n, p, budget, db=None, signature="", repo=None):
+def collect(n, p, budget, db=None, signature="", repo=None, proof_repo=None):
     result = {}
     missing = {}
     deadlines = []
@@ -238,7 +370,7 @@ def collect(n, p, budget, db=None, signature="", repo=None):
             db.execute(
                 "delete from pending_pages where num=? and sig<>?", (n, signature)
             )
-    for rows in file_pages(n, p, budget, db, signature, persist):
+    for rows in file_pages(n, p, budget, db, signature, persist, (proof_repo, repo)):
         for f in rows:
             name = f["filename"]
             seen.add(name)

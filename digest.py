@@ -161,6 +161,8 @@ def snapshot(db):
                     f" · 上下文待重试 {len(coverage['context_pending'])} 个文件，最早 "
                     + h.stamp(coverage["context_retry_at"]).strftime("%m-%d %H:%M")
                 )
+            if coverage.get("history_unmapped"):
+                summary += f" · 整改证据范围不完整或过大，需人工核实 {coverage['history_unmapped']} 项"
             if coverage.get("context_exhausted"):
                 summary += f" · 上下文重试已达上限 {len(coverage['context_exhausted'])} 个文件，需人工补充"
         if current.get("deferrals"):
@@ -176,7 +178,11 @@ def snapshot(db):
                     f" · 第 {f['page']} 页 · 缓存命中 {'是' if f['cached'] else '否'}"
                 )
             fault += " · " + (
-                "重试耗尽，需人工处理" if current["failures"] >= 2 else "待重试"
+                "等待本地 Git 对象或人工重试"
+                if f.get("code") == "COMPARE_TRUNCATED"
+                else "重试耗尽，需人工处理"
+                if current["failures"] >= 2
+                else "待重试"
             )
             summary += f" · {fault} · 首次 {current.get('first_failure', '未知')} · 最近 {current.get('last_failure', '未知')}"
         if current.get("incomplete_reasons"):
