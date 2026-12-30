@@ -224,6 +224,7 @@ def collect(n, p, budget, db=None, signature="", repo=None):
     missing = {}
     deadlines = []
     restored = []
+    attributes = {}
     seen = set()
     pages = 0
     persist = (
@@ -322,9 +323,49 @@ def collect(n, p, budget, db=None, signature="", repo=None):
                         missing[name] = reason + "，缺少可核对的版本内容"
                         continue
                 restored.append(name)
+            # Keep file identity, mode and rename information, never volatile URLs.
+            attributes[name] = {
+                k: f[k]
+                for k in (
+                    "previous_filename",
+                    "old_path",
+                    "new_path",
+                    "status",
+                    "renamed_file",
+                    "new_file",
+                    "deleted_file",
+                    "a_mode",
+                    "b_mode",
+                    "old_mode",
+                    "new_mode",
+                    "blob_id",
+                    "target_branch",
+                    "source_branch",
+                    "additions",
+                    "deletions",
+                )
+                if k in f
+            }
+            if isinstance(patch, dict):
+                attributes[name]["patch"] = {
+                    k: patch[k]
+                    for k in (
+                        "old_path",
+                        "new_path",
+                        "a_mode",
+                        "b_mode",
+                        "new_file",
+                        "renamed_file",
+                        "deleted_file",
+                        "added_lines",
+                        "removed_lines",
+                    )
+                    if k in patch
+                }
             result[name] = diff
         pages += 1
     return result, dict(
+        attributes=attributes,
         total=len(seen),
         read=len(result),
         missing=missing,

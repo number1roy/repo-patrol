@@ -45,7 +45,7 @@ EXTRA = False
 
 
 @contextlib.contextmanager
-def analysis_window(p, version):
+def analysis_window(p, version, spent=0):
     global DEADLINE, LARGE_REMAINING
     before = DEADLINE
     started = time.monotonic()
@@ -62,6 +62,7 @@ def analysis_window(p, version):
         DEADLINE = min(
             before - 180,
             started
+            - (0 if large and not EXTRA else spent)
             + (
                 240
                 if EXTRA
@@ -551,6 +552,100 @@ def chunks(items, limit=36000):
         yield group
 
 
+def complete_hunks(patch):
+    old = new = 0
+    seen = False
+    for line in patch.split("\n"):
+        if line.startswith("@@"):
+            header = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            if (
+                old
+                or new
+                or not header
+                or any(len(x or "") > 10 for x in header.groups())
+            ):
+                return False
+            old, new = (int(x or "1") for x in header.groups())
+            seen = True
+        elif line.startswith((" ", "-", "+")):
+            old -= line[0] != "+"
+            new -= line[0] != "-"
+            if min(old, new) < 0:
+                return False
+        elif line and not line.startswith("\\ No newline"):
+            return False
+    return seen and old == new == 0
+
+
+def diff_proof(p, files, coverage):
+    # Missing paths never generate checkpoints. Rebuilt diffs have already
+    # passed the pinned base/head and line-count checks in evidence.rebuild.
+    base = (p.get("base") or {}).get("sha")
+    if (
+        not isinstance(base, str)
+        or not re.fullmatch("[a-f0-9]{40}", base)
+        or not files
+        or set(coverage.get("missing", {})).intersection(files)
+        or coverage.get("total") != len(files) + len(coverage.get("missing", {}))
+        or set(coverage.get("files", []))
+        != set(files).union(coverage.get("missing", {}))
+    ):
+        return {}
+    attrs = coverage.get("attributes", {})
+    proof = {}
+    for name, patch in files.items():
+        if name not in attrs or not complete_hunks(patch):
+            return {}
+        proof[name] = fingerprint([patch, attrs[name]])
+    return proof
+
+
+def stable_groups(db, n, sha, items):
+    # Keep previous packing boundaries. Rebuild only from the current inputs:
+    # removed blocks cannot return, extra blocks cannot displace unrelated ones.
+    key = "分组/" + n + "/" + sha
+    plan = json.loads(get(db, key) or "[]")
+    groups = list(chunks(items))
+    if len({name for name, _ in items}) != len(items):
+        raise ValueError("文件与讨论标识重复")
+    if plan:
+        blocks = {
+            (name, offset): (name, offset, body)
+            for group in groups
+            for name, offset, body in group
+        }
+        if len(blocks) != sum(map(len, groups)):
+            raise ValueError("批次标识重复")
+        groups = []
+        for prior in plan:
+            group = []
+            size = 0
+            for ident in prior:
+                block = blocks.pop(tuple(ident), None)
+                if block is None:
+                    continue
+                if size + len(block[2]) > 36000 and group:
+                    groups.append(group)
+                    group, size = [], 0
+                group.append(block)
+                size += len(block[2])
+            if group:
+                groups.append(group)
+        size = 0
+        for block in blocks.values():
+            if not size or size + len(block[2]) > 36000:
+                groups.append([])
+                size = 0
+            groups[-1].append(block)
+            size += len(block[2])
+    put(
+        db,
+        key,
+        dump([[[name, offset] for name, offset, _ in group] for group in groups]),
+    )
+    return groups
+
+
 def findings(notes):
     return [
         {"id": str(c["id"]), "text": review_parser.visible(c["body"])}
@@ -568,6 +663,7 @@ def blockers(d, sha, *, archive=False):
     for origin, x in d.get("versions", {}).items():
         if origin == sha:
             continue
+        items.update(x.get("held_findings", {}))
         notes = list(x.get("findings") or [])
         if x.get("report", {}).get("risk"):
             notes.append(
@@ -645,15 +741,19 @@ def fixes_verified(old, current, sha):
     )
 
 
-def assess(db, n, p, report, notes, old):
+def assess(db, n, p, report, notes, old, collected=None):
     sha = p["head"]["sha"]
     current = read(db, n)["versions"][sha]
     signature = current.get("cache_signature", current["signature"])
     parsed = review_parser.parse(report["body"])
-    files, coverage = files_for(n, p, db, signature)
+    files, coverage = collected or files_for(n, p, db, signature)
+    proof = diff_proof(p, files, coverage)
+    coverage.pop("attributes", None)
+    if proof:
+        coverage["manifest"] = fingerprint([proof, coverage["missing"]])
     items = list(files.items()) + [("讨论 " + str(c["id"]), c["body"]) for c in notes]
     results = []
-    groups = list(chunks(items))
+    groups = stable_groups(db, n, sha, items) if proof else list(chunks(items))
     metadata = {"讨论 " + str(c["id"]): note_key(c)[2:] for c in notes}
     pending_blocks = {name: 0 for name in files}
     for group in groups:
@@ -717,7 +817,35 @@ def assess(db, n, p, report, notes, old):
                     data,
                 ]
             )
-            link = lookup(resume_key)
+            # The same head pins source context. Include each whole file even
+            # when split across batches, plus the complete prompt and metadata.
+            # Never carry a gate, decision or a partial diff via this link.
+            shared = None
+            if proof:
+                shared = "输入/" + fingerprint(
+                    [
+                        "inputs-1",
+                        n,
+                        sha,
+                        engine.TASK,
+                        engine.REVIEW,
+                        batch_meta,
+                        data,
+                        [[name, proof.get(name)] for name, _, _ in batch],
+                        report["id"],
+                        note_key(report)[2:],
+                    ]
+                )
+            # Prefer the latest context retry state across all eligible bases.
+            link = lookup(shared) if shared else lookup(resume_key)
+            migrate = (
+                shared
+                and not link
+                and current.get("coverage")
+                and not current["coverage"].get("manifest")
+            )
+            if migrate:
+                link = lookup(resume_key)
             saved = json.loads(link[0]) if link else {}
             retries = saved.get("retries", 0)
             due = saved.get("retry_at")
@@ -769,7 +897,9 @@ def assess(db, n, p, report, notes, old):
                 )
                 data.append(extra)
                 key = fingerprint(
-                    [
+                    [shared, base, extra]
+                    if shared
+                    else [
                         "v2.6",
                         n,
                         base,
@@ -822,16 +952,27 @@ def assess(db, n, p, report, notes, old):
                         (key, dump(result)),
                     )
             if key:
-                saved = dict(key=key, files=list(extra), retries=retries)
+                saved = dict(key=key, files=list(extra), retries=retries, base=base)
                 if context.pending and result.get("上下文缺失"):
                     saved["pending"] = context.pending
                     if retries < 2:
                         saved["retry_at"] = (h.now() + 60 * MINUTE).isoformat()
-                with db:
-                    db.execute(
-                        "insert or replace into analysis_cache values(?,?)",
-                        (resume_key, dump(saved)),
-                    )
+                if not shared:
+                    with db:
+                        db.execute(
+                            "insert or replace into analysis_cache values(?,?)",
+                            (resume_key, dump(saved)),
+                        )
+            if shared and saved:
+                if METRICS is not None and cached and saved.get("base", base) != base:
+                    METRICS["跨基线复用"] = METRICS.get("跨基线复用", 0) + 1
+                if key or migrate or saved.get("base") != base:
+                    saved["base"] = base
+                    with db:
+                        db.execute(
+                            "insert or replace into analysis_cache values(?,?)",
+                            (shared, dump(saved)),
+                        )
             if saved.get("pending"):
                 due = saved.get("retry_at")
                 if due:
@@ -1095,6 +1236,8 @@ def _pull(db, n, audit=False, only_poll=False):
             )
             if v.get("signature") == legacy and parsed == v.get("report"):
                 v.update(signature=sig, cache_signature=legacy)
+        collected = collection_error = None
+        spent = 0
         if v.get("signature") != sig or v.get("report") != parsed:
             # Material may change while the same commit is being reviewed.
             # Keep confirmed findings independent of the disposable analysis.
@@ -1103,11 +1246,56 @@ def _pull(db, n, audit=False, only_poll=False):
                 None,
                 archive=True,
             )
-            if retained:
+            prior = v.get("signature_parts", {})
+            delta = {k for k in parts if parts[k] != prior.get(k)}
+            former = v.get("coverage", {})
+            same = False
+            if (
+                delta == {"基线"}
+                and v.get("report") == parsed
+                and former.get("manifest")
+            ):
+                # Check before turning this revision's own result into new
+                # history. A baseline-only refresh must not feed itself.
+                started = time.monotonic()
+                try:
+                    with analysis_window(p, v):
+                        collected = files_for(n, p, db, sig)
+                    proof = diff_proof(p, *collected)
+                    same = bool(
+                        proof
+                        and fingerprint([proof, collected[1]["missing"]])
+                        == former["manifest"]
+                    )
+                except (
+                    ContinueNextHour,
+                    ValueError,
+                    subprocess.SubprocessError,
+                    RuntimeError,
+                    OSError,
+                ) as exc:
+                    collection_error = exc
+                spent = time.monotonic() - started
+            if same and retained:
+                # If the new verification is interrupted, keep the old findings
+                # available to the next revision without feeding them back here.
+                v["held_findings"] = retained
+            if retained and not same:
+                v.pop("held_findings", None)
                 d["retained"] = retained
                 old = blockers(d, sha)
                 sig = signature(old)
-            prior = v.get("signature_parts", {})
+            progress = {
+                k: v[k] for k in ("deferrals", "deferred_since", "stalled") if k in v
+            }
+            if same:
+                # Keep scheduling credit only. Coverage is reconstructed from
+                # verified checkpoints, never inherited as a final verdict.
+                progress["coverage"] = former
+                if METRICS is not None:
+                    METRICS.setdefault(
+                        "可读差异未变" if former.get("missing") else "差异未变", []
+                    ).append(n)
             v["invalidation"] = (
                 [k for k in parts if parts[k] != prior.get(k)]
                 if prior
@@ -1123,6 +1311,8 @@ def _pull(db, n, audit=False, only_poll=False):
             ):
                 v["invalidation"].append("历史问题")
             retry_policy.reset(v)
+            if same:
+                v.update(progress)
             v.pop("cache_signature", None)
             v.update(signature=sig, progress=iso())
         v.update(
@@ -1166,8 +1356,13 @@ def _pull(db, n, audit=False, only_poll=False):
             v["review_count"] = v.get("review_count", 0) + 1
             save(db, n, d)
             try:
-                with analysis_window(p, v):
-                    assessment = assess(db, n, p, report, notes, old)
+                with analysis_window(p, v, spent):
+                    if collection_error:
+                        raise collection_error
+                    if collected:
+                        assessment = assess(db, n, p, report, notes, old, collected)
+                    else:
+                        assessment = assess(db, n, p, report, notes, old)
             except ContinueNextHour as pause:
                 v["analysis_runs"] -= 1
                 saved = json.loads(get(db, "进度/" + n) or "{}")
@@ -1236,6 +1431,7 @@ def _pull(db, n, audit=False, only_poll=False):
             v.pop("deferrals", None)
             v.pop("stalled", None)
             v.pop("deferred_since", None)
+            v.pop("held_findings", None)
             v.update(assessment, signature=sig, assessed=iso())
             if (p.get("base") or {}).get("sha"):
                 with db:
@@ -1297,6 +1493,18 @@ def _pull(db, n, audit=False, only_poll=False):
     return setstate(
         WAIT, ("超时重试" if len(attempts) > 1 else "触发检视") + "，待回读"
     )
+
+
+def workload(created, previous, latest, reasons, phase, prior_versions=0):
+    if created:
+        return "新增PR"
+    if previous and latest and previous != latest:
+        return "代码更新"
+    if reasons:
+        if "新提交或首次检视" in reasons:
+            return "代码更新" if prior_versions > 1 else "首次检视"
+        return " + ".join(sorted(set(reasons)))
+    return "追加续检" if phase == "追加" else "跟踪与续检"
 
 
 def counters():
@@ -1424,6 +1632,12 @@ def batch(db, end, log, audit=False, metrics=None):
     metrics["主动跳过"] = sorted(excluded, key=int)
     work = [row for row in work if row[0] != "pulls" or row[1] not in excluded]
 
+    new_pulls = {
+        n
+        for kind, n, created, _ in work
+        if kind == "pulls" and h.in_window(created, end - 60 * MINUTE, end)
+    }
+    metrics.update({"分项秒": {}, "耗时分类": {}, "差异未变": [], "跨基线复用": 0})
     last_board = None
 
     def update_board():
@@ -1441,12 +1655,27 @@ def batch(db, end, log, audit=False, metrics=None):
         metrics["处理"][1] += 1
         prior = read(db, n)
         old = prior.get("versions", {}).get(prior.get("sha"), {})
+        previous_reason = metrics["重算原因"].get(n)
         started = time.monotonic()
         try:
             result = pull(db, n, audit, phase in ("回读", "追加"))
         finally:
-            metrics["条目耗时"][phase + " " + n] = round(time.monotonic() - started, 2)
-        d = read(db, n)
+            elapsed = round(time.monotonic() - started, 2)
+            label = phase + " " + n
+            metrics["条目耗时"][label] = elapsed
+            d = read(db, n)
+            reasons = metrics["重算原因"].get(n)
+            category = workload(
+                n in new_pulls,
+                prior.get("sha"),
+                d.get("sha"),
+                reasons if reasons is not previous_reason else None,
+                phase,
+                len(d.get("versions", {})),
+            )
+            metrics["耗时分类"][label] = category
+            totals = metrics["分项秒"]
+            totals[category] = round(totals.get(category, 0) + elapsed, 2)
         v = d.get("versions", {}).get(d.get("sha"), {})
         log(
             "### [PR #" + n + "](" + URL + "pull/" + n + ")",

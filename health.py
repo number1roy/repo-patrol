@@ -144,6 +144,15 @@ def activity(samples):
                 return f"{stats[key]}/{den}" if den else "暂无"
 
             detail += f"""<p>证据归因（V2.7 起，按完成次数）　原始报告缺口 {fraction("报告缺口", total)}　本机新增缺口 {fraction("本机新增缺口", total)}　必要证据无缺口 {fraction("必要证据无缺口", total)}　报告放行但本机未通过 {fraction("报告放行但本机未通过", total)}　新增阻塞项 {stats["新增阻塞项"]} 项　上下文重试读取成功 {fraction("补读成功", stats["补读尝试"])}　追加续检 {sum(len(m.get("追加续检", [])) for m in traced)} 次</p>"""
+        seconds = Counter()
+        for sample in latest:
+            seconds.update(sample.get("分项秒", {}))
+        if seconds:
+            detail += (
+                "<p>PR 处理耗时（每次处理只计一类） "
+                + "　".join(f"{escape(k)} {t:.1f} 秒" for k, t in seconds.most_common())
+                + f"</p><p>基线变化但差异未变 {sum(len(m.get('差异未变', [])) for m in latest)} 次　仅可读部分未变 {sum(len(m.get('可读差异未变', [])) for m in latest)} 次　跨基线复用 {count('跨基线复用')} 批</p>"
+            )
         reasons = Counter(
             label
             for m in latest
